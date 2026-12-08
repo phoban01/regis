@@ -1,0 +1,3 @@
+#!/bin/sh
+# regis guard shim: judges the command by the context's tier, then runs the real kubectl.
+exec "${REGIS_DIR:-$(dirname "$0")/..}/bin/regis" guard kubectl "$@"

@@ -1,0 +1,1627 @@
+#!/usr/bin/env bash
+# regis — a safe Kubernetes cockpit for Rex.
+#
+# One script does everything, on whichever machine the pane runs on:
+#   * pane-scoped contexts   (kubectx/kubens without the shared global state)
+#   * a kubectl/helm guard   (tiers: local / shared / prod, prod is read-only
+#                             until unlocked)
+#   * pickers and viewers    (browse, logs, watch, shell, port-forward)
+#
+# Requires kubectl, fzf and jq. k9s, stern and viddy are used when installed.
+# Written for bash 3.2+ so it runs on a stock macOS.
+
+REGIS_VERSION=0.1.0
+
+# ───────────────────────────── paths & config ──────────────────────────────
+
+_self="${BASH_SOURCE[0]}"
+while [ -L "$_self" ]; do
+  _t=$(readlink "$_self")
+  case "$_t" in /*) _self="$_t" ;; *) _self="$(dirname "$_self")/$_t" ;; esac
+done
+REGIS_DIR="$(cd "$(dirname "$_self")/.." && pwd)"
+REGIS_BIN="$REGIS_DIR/bin/regis"
+SHIMS="$REGIS_DIR/shims"
+export REGIS_DIR
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/regis"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/regis"
+
+# Optional tool bundles go at the END of PATH: what you installed wins.
+for _d in "$REGIS_DIR/tools/bin" "$STATE/tools/bin"; do
+  [ -d "$_d" ] && PATH="$PATH:$_d"
+done
+
+# shellcheck disable=SC1091
+[ -f "$CONFIG/config" ] && . "$CONFIG/config"
+
+[ -n "${REGIS_PROD_PATTERN:-}" ] || REGIS_PROD_PATTERN='(^|[^a-z])(prod|prd|production|live)([^a-z]|$)'
+[ -n "${REGIS_NONPROD_PATTERN:-}" ] || REGIS_NONPROD_PATTERN='(non|pre|not)[-_. ]?(prod|prd)'
+[ -n "${REGIS_LOCAL_PATTERN:-}" ] || REGIS_LOCAL_PATTERN='^(kind-|k3d-|minikube|docker-desktop|orbstack|rancher-desktop|colima|microk8s|k0s|kwok)'
+: "${REGIS_UNLOCK_MINUTES:=15}"
+: "${REGIS_PROD_BG:=#2b1014}"     # pane background on a prod context
+: "${REGIS_UNLOCKED_BG:=#5c1018}" # ... while writes are unlocked
+: "${REGIS_LOGS:=auto}"           # auto | native | stern
+: "${REGIS_WATCH:=auto}"          # auto | native | viddy
+: "${REGIS_TAIL_LINES:=50}"
+
+if [ -z "${NO_COLOR:-}" ]; then
+  C_RED=$'\033[31m' C_GRN=$'\033[32m' C_YEL=$'\033[33m' C_DIM=$'\033[2m' C_BLD=$'\033[1m' C_OFF=$'\033[0m'
+else
+  C_RED="" C_GRN="" C_YEL="" C_DIM="" C_BLD="" C_OFF=""
+fi
+
+# ──────────────────────────────── helpers ──────────────────────────────────
+
+have() { command -v "$1" >/dev/null 2>&1; }
+say() { printf '%s\n' "$*" >&2; }
+warn() { printf '%sregis:%s %s\n' "$C_YEL" "$C_OFF" "$*" >&2; }
+
+pause() {
+  [ -n "${REGIS_POPUP:-}" ] || return 0
+  printf '\n%spress any key%s' "$C_DIM" "$C_OFF" >&2
+  read -rsn1 _ </dev/tty 2>/dev/null
+}
+
+die() {
+  printf '%sregis:%s %s\n' "$C_RED" "$C_OFF" "$*" >&2
+  pause
+  exit 1
+}
+
+need() {
+  local t
+  for t in "$@"; do
+    have "$t" || die "$t is required but not installed (see: regis doctor)"
+  done
+}
+
+# The first NAME on PATH that isn't one of our shims.
+real_bin() {
+  local name=$1 d IFS=:
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    [ -f "$d/.regis-shims" ] && continue
+    if [ -x "$d/$name" ] && [ ! -d "$d/$name" ]; then
+      printf '%s\n' "$d/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+KUBECTL=""
+kubectl_bin() {
+  [ -n "$KUBECTL" ] && return 0
+  KUBECTL=$(real_bin kubectl) || die "kubectl is required but not installed"
+}
+
+# kubectl against the current target, bypassing the guard (reads only).
+kc() {
+  kubectl_bin
+  "$KUBECTL" ${CTX:+--context "$CTX"} "$@"
+}
+
+tier_color() {
+  case "$1" in prod) printf '%s' "$C_RED" ;; local) printf '%s' "$C_GRN" ;; *) printf '%s' "$C_YEL" ;; esac
+}
+
+clock() { # epoch -> HH:MM
+  date -r "$1" +%H:%M 2>/dev/null || date -d "@$1" +%H:%M 2>/dev/null
+}
+
+# ───────────────────────────────── tiers ───────────────────────────────────
+
+tier_of() {
+  local c=$1 t lc
+  if [ -f "$CONFIG/tiers" ]; then
+    t=$(awk -v c="$c" '$1 == c { print $2; exit }' "$CONFIG/tiers")
+    [ -n "$t" ] && { printf '%s\n' "$t"; return; }
+  fi
+  lc=$(printf '%s' "$c" | tr '[:upper:]' '[:lower:]')
+  if printf '%s' "$lc" | grep -Eq -- "$REGIS_PROD_PATTERN" &&
+    ! printf '%s' "$lc" | grep -Eq -- "$REGIS_NONPROD_PATTERN"; then
+    echo prod
+  elif printf '%s' "$lc" | grep -Eq -- "$REGIS_LOCAL_PATTERN"; then
+    echo local
+  else
+    echo shared
+  fi
+}
+
+# ────────────────────────────── pane state ─────────────────────────────────
+#
+# Every k8s pane owns a directory holding
+#   kubeconfig  an overlay that only names the context and namespace; it is
+#               listed ahead of your real kubeconfig in $KUBECONFIG, so it
+#               carries no credentials and switching never edits the shared
+#               file. Being first, it is also where other tools write (see
+#               adopt_overlay), so regis never trusts it blindly.
+#   meta        context, namespace, the Rex block, and the write-unlock expiry
+#   kubeconfig.seen  the overlay as it was when meta was last written
+#   shell.pid   the shell at the prompt in the pane, written by that shell
+
+PANE="" CTX="" NS="" TIER="" BLOCK="" TITLE="" UNLOCK_UNTIL=""
+BASE="${REGIS_BASE_KUBECONFIG:-${KUBECONFIG:-$HOME/.kube/config}}"
+
+meta_get() { sed -n "s/^$2=//p" "$1/meta" 2>/dev/null | head -n 1; }
+
+meta_write() {
+  umask 077
+  {
+    printf 'context=%s\n' "$CTX"
+    printf 'namespace=%s\n' "$NS"
+    printf 'tier=%s\n' "$TIER"
+    printf 'block=%s\n' "$BLOCK"
+    printf 'title=%s\n' "$TITLE"
+    printf 'base=%s\n' "$BASE"
+    printf 'unlock_until=%s\n' "$UNLOCK_UNTIL"
+  } >"$PANE/meta.tmp" && mv "$PANE/meta.tmp" "$PANE/meta"
+  # These notes describe the overlay as it is now. Keep a copy of it, so a
+  # later write to the overlay by anything else can be told apart.
+  [ -f "$PANE/kubeconfig" ] && cp "$PANE/kubeconfig" "$PANE/kubeconfig.seen"
+}
+
+# Has something other than regis written the overlay since the notes were made?
+overlay_drifted() {
+  [ -f "$PANE/kubeconfig" ] || return 1
+  [ "$(<"$PANE/kubeconfig")" != "$(cat "$PANE/kubeconfig.seen" 2>/dev/null)" ]
+}
+
+# Find the pane this invocation belongs to: the pane a popup was opened from,
+# or the pane we're running inside.
+load_pane() {
+  local d=""
+  if [ -n "${REGIS_ORIGIN:-}" ]; then
+    d="$STATE/panes/${REGIS_ORIGIN#block:}"
+  elif [ -n "${REGIS_PANE:-}" ]; then
+    d=$REGIS_PANE
+  fi
+  [ -n "$d" ] && [ -f "$d/meta" ] || return 1
+  PANE=$d
+  CTX=$(meta_get "$PANE" context)
+  NS=$(meta_get "$PANE" namespace)
+  BLOCK=$(meta_get "$PANE" block)
+  TITLE=$(meta_get "$PANE" title)
+  BASE=$(meta_get "$PANE" base)
+  UNLOCK_UNTIL=$(meta_get "$PANE" unlock_until)
+  TIER=$(tier_of "$CTX")
+  export REGIS_PANE="$PANE" REGIS_BASE_KUBECONFIG="$BASE"
+  export KUBECONFIG="$PANE/kubeconfig:$BASE"
+  # Something other than regis wrote the overlay (kind, gcloud, kubectx…).
+  # What kubectl will do has changed, so catch up before anything is judged
+  # or shown by the old notes.
+  if overlay_drifted; then resync_pane; fi
+  return 0
+}
+
+is_unlocked() {
+  [ -n "$UNLOCK_UNTIL" ] && [ "$UNLOCK_UNTIL" -gt "$(date +%s)" ] 2>/dev/null
+}
+
+context_info() { # ctx -> "cluster<TAB>user<TAB>namespace"
+  kubectl_bin
+  KUBECONFIG="$BASE" "$KUBECTL" config view -o json 2>/dev/null |
+    jq -r --arg c "$1" '.contexts[]? | select(.name == $c)
+      | [.context.cluster, .context.user, (.context.namespace // "")] | @tsv'
+}
+
+# Tools that add a cluster (kind, k3d, gcloud, aws eks update-kubeconfig) write
+# to the first file in $KUBECONFIG, which in a pane is the overlay. Move what
+# they wrote into your real kubeconfig, where every pane can see it and where
+# rewriting the overlay can't lose it. The pane's own context entry stays put.
+adopt_overlay() {
+  local ov="$PANE/kubeconfig"
+  [ -n "$PANE" ] && [ -f "$ov" ] && [ -f "$PANE/meta" ] || return 0
+  local own full foreign
+  own=$(meta_get "$PANE" context)
+  # shellcheck disable=SC2016
+  local extra='((.clusters // []) | length) + ((.users // []) | length)
+    + ([.contexts[]? | select(.name != $own)] | length) > 0'
+  # As regis writes it the overlay is JSON, which is cheap to check. A tool
+  # that rewrote it leaves YAML, and that takes kubectl to read.
+  if full=$(jq -c . "$ov" 2>/dev/null) && [ -n "$full" ]; then
+    printf '%s' "$full" | jq -e --arg own "$own" "$extra" >/dev/null 2>&1 || return 0
+  fi
+  kubectl_bin
+  full=$("$KUBECTL" config view --kubeconfig "$ov" --raw -o json 2>/dev/null) || return 0
+  printf '%s' "$full" | jq -e --arg own "$own" "$extra" >/dev/null 2>&1 || return 0
+  foreign=$(printf '%s' "$full" | jq --arg own "$own" '{
+      apiVersion: "v1", kind: "Config",
+      clusters: (.clusters // []), users: (.users // []),
+      contexts: [.contexts[]? | select(.name != $own)] }')
+
+  # They go where kubectl would have put them without the overlay: the first
+  # file of your kubeconfig list that exists, or the last if none does.
+  local dest="" f rest=$BASE
+  while [ -n "$rest" ]; do
+    f=${rest%%:*}
+    if [ "$f" = "$rest" ]; then rest=""; else rest=${rest#*:}; fi
+    [ -n "$f" ] || continue
+    dest=$f
+    [ -f "$f" ] && break
+  done
+
+  umask 077
+  local dir work="" merged="" ok="" before after
+  dir=$(dirname "$dest")
+  mkdir -p "$dir" 2>/dev/null
+  # The working copy sits beside the real file so relative paths in it hold.
+  work=$(mktemp "$dir/.regis-adopt.XXXXXX" 2>/dev/null) && merged=$(mktemp "$dir/.regis-adopt.XXXXXX" 2>/dev/null)
+  if [ -n "$work" ] && [ -n "$merged" ]; then
+    [ -f "$dest" ] && cat "$dest" >"$work"
+    printf '%s\n' "$foreign" >"$PANE/adopt.json"
+    # An entry that is being replaced goes first, so old and new fields don't mix.
+    {
+      printf '%s' "$foreign" | jq -r '.contexts[].name' | while IFS= read -r f; do
+        "$KUBECTL" config --kubeconfig "$work" delete-context "$f"
+      done
+      printf '%s' "$foreign" | jq -r '.clusters[].name' | while IFS= read -r f; do
+        "$KUBECTL" config --kubeconfig "$work" delete-cluster "$f"
+      done
+      printf '%s' "$foreign" | jq -r '.users[].name' | while IFS= read -r f; do
+        "$KUBECTL" config --kubeconfig "$work" delete-user "$f"
+      done
+    } >/dev/null 2>&1
+    before=$("$KUBECTL" config --kubeconfig "$dest" get-contexts -o name 2>/dev/null | grep -c .)
+    if KUBECONFIG="$PANE/adopt.json:$work" "$KUBECTL" config view --raw >"$merged" 2>/dev/null && [ -s "$merged" ]; then
+      after=$("$KUBECTL" config --kubeconfig "$merged" get-contexts -o name 2>/dev/null | grep -c .)
+      # Only replace your kubeconfig with something that holds all of both.
+      if [ "${after:-0}" -ge "${before:-0}" ] &&
+        "$KUBECTL" config view --kubeconfig "$merged" --raw -o json 2>/dev/null |
+        jq -e --argjson f "$foreign" '
+            ([.clusters[]?.name]) as $c | ([.users[]?.name]) as $u | ([.contexts[]?.name]) as $x
+            | ($f.clusters | all(.name as $n | $c | index($n) != null))
+              and ($f.users | all(.name as $n | $u | index($n) != null))
+              and ($f.contexts | all(.name as $n | $x | index($n) != null))' >/dev/null 2>&1; then
+        [ -f "$dest" ] && cp -p "$dest" "$dest.regis-backup" 2>/dev/null
+        # Written through, like kubectl does, so a symlink or odd mode survives.
+        cat "$merged" >"$dest" 2>/dev/null && ok=1
+      fi
+    fi
+  fi
+  rm -f "$work" "$merged" "$PANE/adopt.json"
+
+  local what
+  what=$(printf '%s' "$foreign" | jq -r '[.contexts[].name] | join(", ")')
+  [ -n "$what" ] || what="cluster and user entries"
+  if [ -n "$ok" ]; then
+    say "${C_DIM}regis ▸ a tool wrote $what into this pane's overlay; moved to $dest so every pane sees it${C_OFF}"
+  else
+    mkdir -p "$STATE/orphans"
+    f="$STATE/orphans/$(date +%Y%m%d-%H%M%S)-${PANE##*/}.json"
+    printf '%s\n' "$foreign" >"$f"
+    say "${C_RED}regis ▸ couldn't add $what to $dest.${C_OFF} What the tool wrote is saved in $f"
+  fi
+  # Either way it is safe now: put the overlay back to the pane's entry alone.
+  printf '%s' "$full" | jq --arg own "$own" '{
+      apiVersion: "v1", kind: "Config", "current-context": (."current-context" // $own),
+      contexts: [.contexts[]? | select(.name == $own)] }' >"$ov.tmp" && mv "$ov.tmp" "$ov"
+}
+
+# Point the pane at CTX/NS. Fails if the context doesn't exist.
+write_overlay() {
+  local info cluster user defns
+  adopt_overlay
+  info=$(context_info "$CTX")
+  [ -n "$info" ] || return 1
+  IFS=$'\t' read -r cluster user defns <<EOF
+$info
+EOF
+  [ -n "$NS" ] || NS=${defns:-default}
+  umask 077
+  jq -n --arg c "$CTX" --arg cl "$cluster" --arg u "$user" --arg ns "$NS" '{
+      apiVersion: "v1", kind: "Config", "current-context": $c,
+      contexts: [{ name: $c, context: { cluster: $cl, user: $u, namespace: $ns } }]
+    }' >"$PANE/kubeconfig.tmp" && mv "$PANE/kubeconfig.tmp" "$PANE/kubeconfig"
+}
+
+# Ask the pane's shell to redraw its prompt where it stands, so a change made
+# from a popup shows at once. WINCH is ignored by anything that isn't listening.
+nudge_shell() {
+  local pid
+  pid=$(cat "$PANE/shell.pid" 2>/dev/null)
+  case "$pid" in '' | *[!0-9]*) return 0 ;; esac
+  kill -WINCH "$pid" 2>/dev/null
+  return 0
+}
+
+# Make the pane look like what it is: label it, and tint prod.
+decorate() {
+  nudge_shell
+  [ -n "$BLOCK" ] && have rex || return 0
+  local label="⎈ $CTX/$NS" bg=""
+  if [ "$TIER" = prod ]; then
+    if is_unlocked; then
+      label="$label · WRITE until $(clock "$UNLOCK_UNTIL")"
+      bg=$REGIS_UNLOCKED_BG
+    else
+      label="$label · read-only"
+      bg=$REGIS_PROD_BG
+    fi
+  fi
+  [ -n "$TITLE" ] && label="$TITLE · $label"
+  rex --timeout 3s block rename "$BLOCK" "$label" >/dev/null 2>&1
+  rex --timeout 3s block call -b "$BLOCK" set_theme \
+    "$(jq -cn --arg bg "$bg" '{background: $bg}')" >/dev/null 2>&1
+  return 0
+}
+
+# Make regis's notes match what kubectl will really do in this pane, after
+# something else (kubectl config …, kind, gcloud) changed the overlay.
+RESYNCED=""
+resync_pane() {
+  RESYNCED=1
+  kubectl_bin
+  adopt_overlay
+  local c n
+  c=$("$KUBECTL" config current-context 2>/dev/null)
+  n=$("$KUBECTL" config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+  if [ -n "$c" ]; then
+    if [ "$c" != "$CTX" ]; then UNLOCK_UNTIL=""; fi
+    CTX=$c NS=${n:-default} TIER=$(tier_of "$c")
+    write_overlay
+  fi
+  meta_write
+  decorate
+}
+
+sync_pane() {
+  RESYNCED=""
+  load_pane || return 0
+  [ -n "$RESYNCED" ] || resync_pane
+}
+
+gc_panes() {
+  [ -d "$STATE/panes" ] || return 0
+  find "$STATE/panes" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null
+}
+
+# ────────────────────────────────── guard ──────────────────────────────────
+#
+# Classifies a kubectl/helm command as read, write or destroy, and decides by
+# the context's tier whether it runs, needs a confirmation, or is refused.
+# This is a seatbelt against mistakes, not access control: anything that
+# bypasses the shim (an absolute path, a client library) is not checked.
+# Cluster RBAC is still what actually protects a cluster.
+
+guard_parse() {
+  G_TOOL=$1
+  shift
+  G_VERB="" G_SUB="" G_CTX="" G_NS="" G_DRY="" G_ALLNS="" G_ALL="" G_FORCE="" G_PRUNE="" G_ZERO=""
+  local vflags="" a want="" after_verb=""
+  case "$G_TOOL" in
+    kubectl) vflags=" --kubeconfig --cluster --user --as --as-group --as-uid --token --server -s --certificate-authority --client-certificate --client-key --request-timeout --cache-dir --tls-server-name --password --username --profile --profile-output --log-flush-frequency -v --v --vmodule " ;;
+    helm) vflags=" --kubeconfig --kube-apiserver --kube-as-user --kube-as-group --kube-token --kube-ca-file --kube-tls-server-name --registry-config --repository-cache --repository-config --burst-limit --qps " ;;
+  esac
+  for a in "$@"; do
+    if [ -n "$want" ]; then
+      case "$want" in
+        ctx) G_CTX=$a ;;
+        ns) G_NS=$a ;;
+        replicas) [ "$a" = 0 ] && G_ZERO=1 ;;
+      esac
+      want=""
+      continue
+    fi
+    case "$a" in
+      --) break ;;
+      --context=* | --kube-context=*) G_CTX=${a#*=} ;;
+      --context | --kube-context) want=ctx ;;
+      --namespace=*) G_NS=${a#*=} ;;
+      --namespace | -n) want=ns ;;
+      -n?*) G_NS=${a#-n} ;;
+      --dry-run | --dry-run=client | --dry-run=server | --dry-run=true) G_DRY=1 ;;
+      -A | --all-namespaces | --all-namespaces=true) G_ALLNS=1 ;;
+      --all | --all=true) G_ALL=1 ;;
+      --force | --force=true) G_FORCE=1 ;;
+      --prune | --prune=true) G_PRUNE=1 ;;
+      --replicas=0) G_ZERO=1 ;;
+      --replicas) want=replicas ;;
+      -*)
+        after_verb=""
+        if [ -z "$G_VERB" ]; then
+          case "$vflags" in *" $a "*) want=skip ;; esac
+        fi
+        ;;
+      *)
+        if [ -z "$G_VERB" ]; then
+          G_VERB=$a
+          after_verb=1
+        elif [ -n "$after_verb" ]; then
+          G_SUB=$a
+          after_verb=""
+        fi
+        ;;
+    esac
+  done
+}
+
+guard_classify() {
+  local c=unknown v
+  case "$G_TOOL" in
+    kubectl)
+      case "$G_VERB" in
+        "" | get | describe | logs | log | top | explain | api-resources | api-versions | version | cluster-info | diff | events | wait | completion | kustomize | options | help | plugin | port-forward | proxy) c=read ;;
+        auth) case "$G_SUB" in reconcile) c=write ;; *) c=read ;; esac ;;
+        config) case "$G_SUB" in "" | view | get-contexts | get-clusters | get-users | current-context) c=read ;; *) c=config ;; esac ;;
+        rollout) case "$G_SUB" in "" | status | history) c=read ;; undo) c=destroy ;; *) c=write ;; esac ;;
+        delete | drain) c=destroy ;;
+        apply | create | replace | patch | edit | set | label | annotate | scale | autoscale | expose | run | cp | attach | exec | debug | taint | cordon | uncordon | certificate) c=write ;;
+      esac
+      [ "$G_VERB" = replace ] && [ -n "$G_FORCE" ] && c=destroy
+      [ "$G_VERB" = apply ] && [ -n "$G_PRUNE" ] && c=destroy
+      [ "$G_VERB" = scale ] && [ -n "$G_ZERO" ] && c=destroy
+      ;;
+    helm)
+      case "$G_VERB" in
+        "" | list | ls | get | status | history | hist | show | inspect | search | template | lint | version | env | repo | dependency | dep | pull | fetch | package | verify | completion | help | plugin | create | diff | registry) c=read ;;
+        uninstall | delete | del | un | rollback) c=destroy ;;
+        install | upgrade | test | push) c=write ;;
+      esac
+      ;;
+  esac
+  if [ "$c" = unknown ]; then
+    for v in ${REGIS_READ_VERBS:-}; do
+      [ "$v" = "$G_VERB" ] && c=read
+    done
+  fi
+  if [ -n "$G_DRY" ]; then
+    case "$c" in write | destroy) c=read ;; esac
+  fi
+  G_CLASS=$c
+}
+
+# Sets G_DECISION (allow | confirm | deny), G_ECTX, G_ENS, G_TIER, G_WHY.
+guard_decide() {
+  G_DECISION=allow G_WHY=""
+  G_ECTX=${G_CTX:-$CTX}
+  if [ -z "$G_ECTX" ]; then
+    kubectl_bin
+    G_ECTX=$("$KUBECTL" config current-context 2>/dev/null)
+  fi
+  G_ENS=${G_NS:-$NS}
+  G_TIER=$(tier_of "$G_ECTX")
+  case "$G_CLASS" in read | config) return 0 ;; esac
+  [ -n "$G_ECTX" ] || return 0
+  case "$G_TIER" in
+    local) ;;
+    shared) [ "$G_CLASS" = destroy ] && G_DECISION=confirm ;;
+    prod)
+      # An unlock belongs to one pane and one context.
+      if is_unlocked && [ "$G_ECTX" = "$CTX" ]; then
+        [ "$G_CLASS" = destroy ] && G_DECISION=confirm
+      else
+        G_DECISION=deny
+        G_WHY="'$G_ECTX' is a prod context and this pane is read-only"
+      fi
+      ;;
+  esac
+  return 0
+}
+
+# Turn "delete …" into the "get … -o name" that lists what it would hit.
+guard_preview() {
+  [ "$G_TOOL" = kubectl ] && [ "$G_VERB" = delete ] || return 0
+  local out=() a skip="" done_verb="" names n
+  for a in "$@"; do
+    if [ -n "$skip" ]; then skip=""; continue; fi
+    case "$a" in
+      delete)
+        if [ -z "$done_verb" ]; then out+=(get); done_verb=1; else out+=("$a"); fi
+        ;;
+      --force | --force=* | --now | --now=* | --wait | --wait=* | --all | --all=* | --cascade | --cascade=* | --grace-period=* | --timeout=* | --dry-run* | --output=* | -o?*) ;;
+      --grace-period | --timeout | -o | --output) skip=1 ;;
+      *) out+=("$a") ;;
+    esac
+  done
+  names=$("$KUBECTL" "${out[@]}" -o name --ignore-not-found --request-timeout=8s 2>/dev/null) || return 0
+  [ -n "$names" ] || { say "   ${C_DIM}matches nothing right now${C_OFF}"; return 0; }
+  n=$(printf '%s\n' "$names" | wc -l | tr -d ' ')
+  say "   ${C_BLD}matches $n object(s):${C_OFF}"
+  printf '%s\n' "$names" | head -n 15 | sed 's/^/     /' >&2
+  [ "$n" -gt 15 ] && say "     ${C_DIM}… and $((n - 15)) more${C_OFF}"
+  return 0
+}
+
+guard_confirm() {
+  local tc ans
+  tc=$(tier_color "$G_TIER")
+  say ""
+  say " ${tc}${C_BLD}regis ▸ destructive command on ⎈ $G_ECTX${C_OFF}${G_ENS:+ ${C_DIM}namespace${C_OFF} $G_ENS}  ${tc}[$G_TIER]${C_OFF}"
+  say "   $G_TOOL $*"
+  [ -n "$G_ALLNS" ] && say "   ${C_RED}${C_BLD}⚠ spans ALL namespaces${C_OFF}"
+  [ -n "$G_ALL" ] && say "   ${C_RED}${C_BLD}⚠ uses --all${C_OFF}"
+  guard_preview "$@"
+  if [ "${REGIS_ASSUME_YES:-}" = 1 ] && [ "$G_TIER" != prod ]; then
+    return 0
+  fi
+  # A person has to answer. Scripts and agents have no terminal to ask on.
+  if [ ! -t 2 ] || ! { : </dev/tty; } 2>/dev/null; then
+    say " ${C_RED}refused:${C_OFF} needs a confirmation and there is no terminal to ask on."
+    [ "$G_TIER" != prod ] && say " ${C_DIM}Set REGIS_ASSUME_YES=1 to allow it from a script.${C_OFF}"
+    return 1
+  fi
+  printf ' Proceed? [y/N] ' >&2
+  read -r ans </dev/tty
+  case "$ans" in y | Y | yes | YES) return 0 ;; esac
+  say " aborted."
+  return 1
+}
+
+cmd_guard() {
+  local explain=""
+  if [ "$1" = --explain ]; then explain=1; shift; fi
+  local tool=$1 real=""
+  shift
+  if [ -z "$explain" ]; then
+    real=$(real_bin "$tool") || { say "regis: $tool is not installed"; exit 127; }
+  fi
+  if [ -z "$explain" ] && [ "${REGIS_GUARD:-on}" = off ]; then exec "$real" "$@"; fi
+
+  guard_parse "$tool" "$@"
+  guard_classify
+  # Reads are the common case: get out of the way before doing any more work.
+  if [ "$G_CLASS" = read ] && [ -z "$explain" ]; then exec "$real" "$@"; fi
+
+  load_pane
+  [ "$tool" = kubectl ] && [ -n "$real" ] && KUBECTL=$real
+  guard_decide
+
+  if [ -n "$explain" ]; then
+    printf 'tool=%s verb=%s class=%s context=%s tier=%s decision=%s\n' \
+      "$tool" "${G_VERB}${G_SUB:+ $G_SUB}" "$G_CLASS" "${G_ECTX:-none}" "$G_TIER" "$G_DECISION"
+    return 0
+  fi
+
+  case "$G_DECISION" in
+    deny)
+      say ""
+      say " ${C_RED}${C_BLD}regis ▸ blocked:${C_OFF} $G_WHY."
+      say "   $tool $*"
+      if [ -n "$PANE" ] && [ "$G_ECTX" = "$CTX" ]; then
+        say " Run ${C_BLD}regis unlock${C_OFF} to allow writes here for $REGIS_UNLOCK_MINUTES minutes."
+      else
+        say " Open a pane on that context (${C_BLD}regis tab $G_ECTX${C_OFF}) and unlock it there."
+      fi
+      exit 1
+      ;;
+    confirm)
+      guard_confirm "$@" || exit 1
+      ;;
+    allow)
+      if [ "$G_TIER" = prod ] && [ "$G_CLASS" != config ]; then
+        say "${C_RED}regis ▸ writing to prod ⎈ $G_ECTX${C_OFF}${G_ENS:+ ${C_DIM}ns $G_ENS${C_OFF}}"
+      fi
+      ;;
+  esac
+
+  if [ "$G_CLASS" = config ]; then
+    # kubeconfig edits land in this pane's overlay; refresh what the pane shows.
+    "$real" "$@"
+    local rc=$?
+    sync_pane
+    exit $rc
+  fi
+  exec "$real" "$@"
+}
+
+# Would this command be allowed from the current target? (used before spawning)
+guard_precheck() {
+  guard_parse "$@"
+  guard_classify
+  guard_decide
+  if [ "$G_DECISION" = deny ]; then
+    say ""
+    say " ${C_RED}${C_BLD}regis ▸ blocked:${C_OFF} $G_WHY."
+    if [ -n "$PANE" ]; then
+      say " Run ${C_BLD}regis unlock${C_OFF} in that pane first."
+    else
+      say " Open a pane on it (${C_BLD}regis tab $G_ECTX${C_OFF}) and run ${C_BLD}regis unlock${C_OFF} there."
+    fi
+    return 1
+  fi
+  return 0
+}
+
+# ───────────────────────────── entering a pane ─────────────────────────────
+
+cmd_enter() {
+  local c="" n="" title="" until=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -c | --context) c=$2; shift 2 ;;
+      -n | --namespace) n=$2; shift 2 ;;
+      --title) title=$2; shift 2 ;;
+      --unlock-until) until=$2; shift 2 ;;
+      --kubeconfig) BASE=$2; export REGIS_BASE_KUBECONFIG="$2"; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  need jq
+  kubectl_bin
+
+  # Inherit from the pane we were started in, if any.
+  local given_base=$BASE
+  if load_pane; then
+    [ -n "$c" ] || { c=$CTX; [ -n "$n" ] || n=$NS; }
+    BASE=$given_base
+  fi
+  [ -n "$c" ] || c=$(KUBECONFIG="$BASE" "$KUBECTL" config current-context 2>/dev/null)
+  if [ -z "$c" ]; then
+    c=$(pick_context) || exit 1
+    c=${c#*$'\t'}
+  fi
+
+  local id=${REX_BLOCK:-}
+  id=${id#block:}
+  [ -n "$id" ] || id="pid-$$"
+  PANE="$STATE/panes/$id"
+  (umask 077; mkdir -p "$PANE") || die "can't create $PANE"
+  gc_panes
+
+  CTX=$c NS=$n BLOCK=${REX_BLOCK:-} TITLE=$title UNLOCK_UNTIL=$until
+  TIER=$(tier_of "$CTX")
+  write_overlay || die "no context named '$CTX' in $BASE"
+  [ "$TIER" = prod ] || UNLOCK_UNTIL=""
+  meta_write
+
+  # The pane's own bin/ holds the guard shims, and only for tools you have.
+  mkdir -p "$PANE/bin"
+  : >"$PANE/bin/.regis-shims"
+  ln -sf "$SHIMS/kubectl" "$PANE/bin/kubectl"
+  if real_bin helm >/dev/null; then ln -sf "$SHIMS/helm" "$PANE/bin/helm"; else rm -f "$PANE/bin/helm"; fi
+
+  export REGIS_PANE="$PANE" REGIS_BASE_KUBECONFIG="$BASE"
+  export KUBECONFIG="$PANE/kubeconfig:$BASE"
+  case ":$PATH:" in *":$PANE/bin:"*) ;; *) export PATH="$PANE/bin:$PATH" ;; esac
+  (decorate &) >/dev/null 2>&1
+
+  if [ $# -gt 0 ]; then exec "$@"; fi
+
+  local sh=${SHELL:-/bin/sh}
+  case "$(basename "$sh")" in
+    zsh)
+      if [ -n "${ZDOTDIR+set}" ]; then export REGIS_USER_ZDOTDIR="$ZDOTDIR"; else export REGIS_ZDOTDIR_UNSET=1; fi
+      # zsh reads its startup files from ZDOTDIR. That is a directory in this
+      # machine's state rather than the plugin's own: a system zshrc runs
+      # before ours and writes there (compinit's dump), and the plugin may be
+      # read-only or shared between machines.
+      local zd="$STATE/zsh"
+      mkdir -p "$zd"
+      ln -sf "$REGIS_DIR/shell/zsh/.zshenv" "$zd/.zshenv"
+      ln -sf "$REGIS_DIR/shell/zsh/.zshrc" "$zd/.zshrc"
+      ZDOTDIR="$zd" exec "$sh" -i
+      ;;
+    bash) exec "$sh" --rcfile "$REGIS_DIR/shell/regis.bash" -i ;;
+    *) exec "$sh" -i ;;
+  esac
+}
+
+# ─────────────────────────────── spawning ──────────────────────────────────
+
+ANCHOR="${REGIS_ORIGIN:-${REX_BLOCK:-}}"
+in_rex() { [ -n "$ANCHOR" ] && have rex; }
+
+# spawn WHERE LABEL FOCUS RATIO CMD…   WHERE: below | right | tab
+# Runs CMD in a new k8s pane on the current target. Outside Rex there is
+# nowhere to put a pane, so the command takes over this terminal instead.
+spawn() {
+  local where=$1 label=$2 focus=$3 ratio=$4
+  shift 4
+  local enter=("$REGIS_BIN" enter -c "$CTX" -n "$NS" --kubeconfig "$BASE")
+  [ -n "$label" ] && enter+=(--title "$label")
+  is_unlocked && enter+=(--unlock-until "$UNLOCK_UNTIL")
+  [ $# -gt 0 ] && enter+=(-- "$@")
+  if ! in_rex; then
+    exec "${enter[@]}"
+  fi
+  local json
+  case "$where" in
+    tab)
+      json=$(rex window new "⎈ $CTX${label:+ · $label}" --json -- "${enter[@]}") || return 1
+      ;;
+    *)
+      json=$(rex split -b "$ANCHOR" --split="$where" --ratio "$ratio" --focus="$focus" --json -- "${enter[@]}") || return 1
+      ;;
+  esac
+  LAST_BLOCK=$(printf '%s' "$json" | jq -r '.block_ids[0] // empty')
+  [ "$focus" = true ] && focus_after "$LAST_BLOCK"
+  return 0
+}
+
+spawn_quiet() { spawn "$@" || die "couldn't open a pane"; }
+
+# When a popup closes, Rex picks the next pane to focus on its own. Say which
+# one we mean: the new pane if it asked for focus, else the pane we came from.
+FOCUS_FILE=""
+focus_after() {
+  [ -n "${REGIS_POPUP:-}" ] && [ -n "$1" ] || return 0
+  if [ -n "${REGIS_FOCUS_FILE:-}" ]; then printf '%s' "$1" >"$REGIS_FOCUS_FILE"; fi
+}
+
+popup_begin() {
+  [ -n "${REGIS_POPUP:-}" ] && [ -z "${REGIS_FOCUS_FILE:-}" ] && have rex || return 0
+  FOCUS_FILE=$(mktemp "${TMPDIR:-/tmp}/regis-focus.XXXXXX")
+  export REGIS_FOCUS_FILE="$FOCUS_FILE"
+  printf '%s' "${REGIS_ORIGIN:-}" >"$FOCUS_FILE"
+}
+
+popup_end() {
+  [ -n "$FOCUS_FILE" ] || return 0
+  local target
+  target=$(cat "$FOCUS_FILE" 2>/dev/null)
+  rm -f "$FOCUS_FILE"
+  [ -n "$target" ] || return 0
+  # Runs just after this popup's terminal is gone, so it must outlive it.
+  (
+    trap '' HUP
+    sleep 0.3
+    rex --timeout 3s focus "$target"
+  ) >/dev/null 2>&1 </dev/null &
+}
+
+# ──────────────────────────────── pickers ──────────────────────────────────
+
+fz() {
+  fzf --ansi --layout=reverse --border=rounded --info=inline --height=100% \
+    --prompt='❯ ' --pointer='▸' --marker='●' "$@"
+}
+
+target_banner() {
+  local tc
+  tc=$(tier_color "$TIER")
+  printf '%s⎈ %s%s / %s  %s[%s%s]%s' "$tc$C_BLD" "$CTX" "$C_OFF" "$NS" "$tc" "$TIER" \
+    "$( [ "$TIER" = prod ] && { is_unlocked && printf ' · WRITE until %s' "$(clock "$UNLOCK_UNTIL")" || printf ' · read-only'; })" "$C_OFF"
+}
+
+# Prints "KEY<TAB>context".
+pick_context() {
+  need fzf jq
+  kubectl_bin
+  local rows cur=${CTX:-}
+  rows=$(KUBECONFIG="$BASE" "$KUBECTL" config view -o json 2>/dev/null |
+    jq -r '.contexts[]? | [.name, .context.cluster, (.context.namespace // "default")] | @tsv')
+  [ -n "$rows" ] || die "no contexts found in $BASE"
+  local out
+  out=$(printf '%s\n' "$rows" | while IFS=$'\t' read -r name cluster ns; do
+    t=$(tier_of "$name")
+    mark=" "
+    [ "$name" = "$cur" ] && mark="*"
+    printf '%s\t%s %s%-7s%s %-36s %s%s  ns:%s%s\n' "$name" "$mark" "$(tier_color "$t")" "$t" "$C_OFF" \
+      "$name" "$C_DIM" "$cluster" "$ns" "$C_OFF"
+  done | fz --delimiter='\t' --with-nth=2.. --expect=ctrl-t \
+    --header="Context   enter: use here · ctrl-t: open in a new tab${cur:+   (current: $cur)}" \
+    --preview="'$REGIS_BIN' _ctxinfo {1}" --preview-window=down,6,border-top) || return 1
+  local key sel
+  key=$(printf '%s\n' "$out" | sed -n 1p)
+  sel=$(printf '%s\n' "$out" | sed -n 2p | cut -f1)
+  [ -n "$sel" ] || return 1
+  printf '%s\t%s\n' "$key" "$sel"
+}
+
+cmd__ctxinfo() {
+  local info cluster user ns t server
+  info=$(context_info "$1")
+  IFS=$'\t' read -r cluster user ns <<EOF
+$info
+EOF
+  t=$(tier_of "$1")
+  kubectl_bin
+  server=$(KUBECONFIG="$BASE" "$KUBECTL" config view -o json 2>/dev/null |
+    jq -r --arg c "$cluster" '.clusters[]? | select(.name == $c) | .cluster.server')
+  printf '%stier%s     %s%s%s\n' "$C_DIM" "$C_OFF" "$(tier_color "$t")" "$t" "$C_OFF"
+  printf '%scluster%s  %s  %s%s%s\n' "$C_DIM" "$C_OFF" "$cluster" "$C_DIM" "$server" "$C_OFF"
+  printf '%suser%s     %s\n' "$C_DIM" "$C_OFF" "$user"
+  printf '%sdefault namespace%s  %s\n' "$C_DIM" "$C_OFF" "${ns:-default}"
+}
+
+# Make sure CTX/NS are set: from the pane, or by asking.
+need_target() {
+  need fzf jq
+  kubectl_bin
+  if load_pane; then return 0; fi
+  local r
+  r=$(pick_context) || exit 0
+  CTX=${r#*$'\t'}
+  NS=$(context_info "$CTX" | cut -f3)
+  NS=${NS:-default}
+  TIER=$(tier_of "$CTX")
+  export KUBECONFIG="$BASE"
+}
+
+cmd_ctx() {
+  need jq
+  kubectl_bin
+  load_pane
+  local key="" c="${1:-}"
+  if [ -z "$c" ]; then
+    local r
+    r=$(pick_context) || exit 0
+    key=${r%%$'\t'*}
+    c=${r#*$'\t'}
+  fi
+  [ -n "$(context_info "$c")" ] || die "no context named '$c'"
+  if [ -n "$PANE" ] && [ "$key" != ctrl-t ]; then
+    # Retarget this pane. An unlock never follows you to another context.
+    CTX=$c NS="" UNLOCK_UNTIL="" TIER=$(tier_of "$c")
+    write_overlay && meta_write && decorate
+    [ -z "${REGIS_POPUP:-}" ] && say "$(target_banner)"
+    return 0
+  fi
+  # A plain shell can't be re-pointed from outside, so open a k8s tab.
+  CTX=$c NS=$(context_info "$c" | cut -f3) NS=${NS:-default} UNLOCK_UNTIL="" TIER=$(tier_of "$c")
+  spawn_quiet tab "" true 50
+}
+
+cmd_tab() {
+  need jq
+  kubectl_bin
+  load_pane
+  local c="${1:-}"
+  if [ -z "$c" ]; then
+    local r
+    r=$(pick_context) || exit 0
+    c=${r#*$'\t'}
+  fi
+  [ -n "$(context_info "$c")" ] || die "no context named '$c'"
+  if [ "$c" != "$CTX" ]; then UNLOCK_UNTIL=""; NS=$(context_info "$c" | cut -f3); fi
+  CTX=$c NS=${NS:-default} TIER=$(tier_of "$c")
+  spawn_quiet tab "" true 50
+}
+
+cmd_ns() {
+  need_target
+  local n="${1:-}"
+  if [ -z "$n" ]; then
+    local list out
+    list=$(kc get namespaces --no-headers -o custom-columns=NAME:.metadata.name,STATUS:.status.phase --request-timeout=10s 2>&1) ||
+      list=""
+    out=$(printf '%s\n' "$list" | awk -v cur="$NS" 'NF { printf "%s\t%s %-40s %s\n", $1, ($1 == cur ? "*" : " "), $1, $2 }' |
+      fz --delimiter='\t' --with-nth=2.. --print-query \
+        --header="$(target_banner)
+Namespace · enter: use (or type one you can't list)" \
+        --preview="'$REGIS_BIN' _nsinfo {1}" --preview-window='right,60%,border-left,<100(down,50%,border-top)')
+    n=$(printf '%s\n' "$out" | sed -n 2p | cut -f1)
+    [ -n "$n" ] || n=$(printf '%s\n' "$out" | sed -n 1p)
+    [ -n "$n" ] || exit 0
+  fi
+  if [ -z "$PANE" ]; then
+    NS=$n
+    spawn_quiet tab "" true 50
+    return 0
+  fi
+  NS=$n
+  write_overlay && meta_write && decorate
+  [ -z "${REGIS_POPUP:-}" ] && say "$(target_banner)"
+  return 0
+}
+
+cmd__nsinfo() {
+  load_pane
+  CTX=${REGIS_CTX:-$CTX}
+  kc get pods -n "$1" --request-timeout=6s 2>&1 | head -n 60
+}
+
+# Pick a resource kind. Prints e.g. "pods" (or whatever was typed).
+KINDS="pods
+deployments
+statefulsets
+daemonsets
+jobs
+cronjobs
+services
+ingresses
+nodes
+events
+configmaps
+secrets
+persistentvolumeclaims
+horizontalpodautoscalers
+namespaces"
+
+pick_kind() {
+  local cache extra="" out k
+  cache="$STATE/cache/kinds-$(printf '%s' "$CTX" | tr -c 'A-Za-z0-9._-' '_')"
+  mkdir -p "$STATE/cache"
+  if [ -z "$(find "$cache" -mtime -1 2>/dev/null)" ]; then
+    kc api-resources --verbs=list -o name --request-timeout=8s >"$cache.tmp" 2>/dev/null &&
+      mv "$cache.tmp" "$cache"
+  fi
+  [ -f "$cache" ] && extra=$(cat "$cache")
+  out=$(printf '%s\n%s\n' "$KINDS" "$extra" | awk 'NF && !seen[$0]++' |
+    fz --print-query --header="$(target_banner)
+$1 · type to filter, or type any 'kubectl get' arguments") || true
+  k=$(printf '%s\n' "$out" | sed -n 2p)
+  [ -n "$k" ] || k=$(printf '%s\n' "$out" | sed -n 1p)
+  [ -n "$k" ] || return 1
+  printf '%s\n' "$k"
+}
+
+# ─────────────────────────────── the browser ───────────────────────────────
+#
+# A k9s-style explorer made from fzf: a live list of one kind with a describe
+# preview, and keys that act on the highlighted object.
+
+browse_env() { # persist what the fzf callbacks need
+  export REGIS_CTX="$CTX" REGIS_NS="$NS" REGIS_KIND="$KIND" REGIS_BROWSE="$BROWSE"
+}
+
+cmd__list() {
+  CTX=$REGIS_CTX
+  kubectl_bin
+  # shellcheck disable=SC2086
+  if [ -f "$REGIS_BROWSE/allns" ]; then
+    kc get $REGIS_KIND --all-namespaces --request-timeout=15s 2>&1
+  else
+    kc get $REGIS_KIND -n "$REGIS_NS" --request-timeout=15s 2>&1
+  fi
+}
+
+cmd__toggle_allns() {
+  if [ -f "$REGIS_BROWSE/allns" ]; then rm -f "$REGIS_BROWSE/allns"; else : >"$REGIS_BROWSE/allns"; fi
+}
+
+# The kind to act on: the first word of what was asked for ("pods -l app=x").
+browse_kind() { printf '%s' "${REGIS_KIND%% *}"; }
+
+pager() { # [language]
+  if have bat && [ -n "${1:-}" ]; then
+    bat --language "$1" --style=plain --paging=always
+  else
+    ${PAGER:-less -R}
+  fi
+}
+
+cmd__act() {
+  local action=$1 ns name kind
+  shift
+  load_pane
+  CTX=$REGIS_CTX NS=$REGIS_NS TIER=$(tier_of "$CTX")
+  kubectl_bin
+  if [ -f "$REGIS_BROWSE/allns" ]; then ns=$1 name=$2; else ns=$NS name=$1; fi
+  kind=$(browse_kind)
+  [ -n "$name" ] || return 0
+  # `kubectl get all` and friends print "kind/name" in the first column.
+  case "$name" in */*) kind=${name%%/*}; name=${name#*/} ;; esac
+  local shim=("$SHIMS/kubectl" --context "$CTX" -n "$ns")
+  case "$action" in
+    preview) kc describe "$kind" "$name" -n "$ns" --request-timeout=8s 2>&1 | head -n 200 ;;
+    describe) kc describe "$kind" "$name" -n "$ns" 2>&1 | pager ;;
+    yaml) kc get "$kind" "$name" -n "$ns" -o yaml 2>&1 | pager yaml ;;
+    events) kc events -n "$ns" --for "$kind/$name" 2>&1 | pager ;;
+    edit) "${shim[@]}" edit "$kind" "$name" || pause_inline ;;
+    delete) "${shim[@]}" delete "$kind" "$name"; pause_inline ;;
+    restart) "${shim[@]}" rollout restart "$kind" "$name"; pause_inline ;;
+    logs) NS=$ns; open_logs "$(log_ref "$kind" "$name")" ;;
+    shell) NS=$ns; open_shell "$name" ;;
+    forward) NS=$ns; open_forward "$kind/$name" ;;
+  esac
+}
+
+pause_inline() {
+  printf '\n%spress any key%s' "$C_DIM" "$C_OFF" >&2
+  read -rsn1 _ </dev/tty 2>/dev/null
+}
+
+log_ref() { # kind name -> pod/x | deployment/x | …
+  case "$1" in
+    po | pod | pods) printf 'pod/%s' "$2" ;;
+    deploy | deployment | deployments | deployment.apps) printf 'deployment/%s' "$2" ;;
+    sts | statefulset | statefulsets | statefulset.apps) printf 'statefulset/%s' "$2" ;;
+    ds | daemonset | daemonsets | daemonset.apps) printf 'daemonset/%s' "$2" ;;
+    job | jobs | job.batch) printf 'job/%s' "$2" ;;
+    rs | replicaset | replicasets | replicaset.apps) printf 'replicaset/%s' "$2" ;;
+    svc | service | services) printf 'service/%s' "$2" ;;
+    *) printf '%s/%s' "$1" "$2" ;;
+  esac
+}
+
+cmd_get() {
+  need_target
+  KIND="$*"
+  if [ -z "$KIND" ]; then KIND=$(pick_kind "Browse") || exit 0; fi
+  BROWSE=$(mktemp -d "${TMPDIR:-/tmp}/regis-browse.XXXXXX")
+  trap 'rm -rf "$BROWSE"; popup_end' EXIT
+  browse_env
+  local self="'$REGIS_BIN'" keys
+  keys="enter describe · ^y yaml · ^v events · ^l logs · ^s shell · ^f forward
+^e edit · ^o restart · ^x delete · ^a all namespaces · ^r reload · ^/ preview"
+  # Every loop is one visit to the list; actions that open a pane end the visit.
+  fz --header-lines=1 \
+    --header="$(target_banner)   $KIND
+$keys" \
+    --bind="start:reload($self _list)" \
+    --bind="ctrl-r:reload($self _list)" \
+    --bind="ctrl-a:execute-silent($self _toggle_allns)+reload($self _list)" \
+    --bind="enter:execute($self _act describe {1} {2})" \
+    --bind="ctrl-y:execute($self _act yaml {1} {2})" \
+    --bind="ctrl-v:execute($self _act events {1} {2})" \
+    --bind="ctrl-e:execute($self _act edit {1} {2})+reload($self _list)" \
+    --bind="ctrl-o:execute($self _act restart {1} {2})+reload($self _list)" \
+    --bind="ctrl-x:execute($self _act delete {1} {2})+reload($self _list)" \
+    --bind="ctrl-l:execute($self _act logs {1} {2})" \
+    --bind="ctrl-s:execute($self _act shell {1} {2})+abort" \
+    --bind="ctrl-f:execute($self _act forward {1} {2})+abort" \
+    --bind="ctrl-/:toggle-preview" \
+    --preview="$self _act preview {1} {2}" --preview-window='right,50%,border-left,wrap,<100(down,45%,border-top,wrap)' </dev/null
+  return 0
+}
+
+# ───────────────────────────────── logs ────────────────────────────────────
+
+use_stern() {
+  case "$REGIS_LOGS" in
+    stern) return 0 ;;
+    native) return 1 ;;
+    *) have stern ;;
+  esac
+}
+
+# open_logs REF…   REF: pod/x deployment/y …
+open_logs() {
+  local ref label
+  # Pods share one pane; each workload gets its own.
+  local pods=()
+  for ref in "$@"; do
+    case "$ref" in
+      pod/*) pods+=("${ref#pod/}") ;;
+      *)
+        label="logs ${ref#*/}"
+        if use_stern; then
+          spawn_quiet below "$label" false 40 stern --context "$CTX" -n "$NS" --tail "$REGIS_TAIL_LINES" "$ref"
+        else
+          spawn_quiet below "$label" false 40 "$REGIS_BIN" tail "$ref"
+        fi
+        ;;
+    esac
+  done
+  [ ${#pods[@]} -gt 0 ] || return 0
+  label="logs ${pods[0]}"
+  [ ${#pods[@]} -gt 1 ] && label="logs ${#pods[@]} pods"
+  if use_stern; then
+    local re
+    re=$(printf '%s|' "${pods[@]}")
+    spawn_quiet below "$label" false 40 stern --context "$CTX" -n "$NS" --tail "$REGIS_TAIL_LINES" "^(${re%|})\$"
+  else
+    local refs=() p
+    for p in "${pods[@]}"; do refs+=("pod/$p"); done
+    spawn_quiet below "$label" false 40 "$REGIS_BIN" tail "${refs[@]}"
+  fi
+}
+
+cmd_logs() {
+  need_target
+  if [ $# -gt 0 ]; then
+    open_logs "$@"
+    return 0
+  fi
+  local rows sel refs=()
+  rows=$(kc get pods,deployments,statefulsets,daemonsets,jobs -n "$NS" -o json --request-timeout=15s 2>/dev/null |
+    jq -r '.items[] | (.kind | ascii_downcase) as $k
+      | if $k == "pod" then
+          [ "pod/" + .metadata.name, .status.phase,
+            (([.status.containerStatuses[]?.restartCount] | add // 0 | tostring) + " restarts") ]
+        elif $k == "daemonset" then
+          [ $k + "/" + .metadata.name,
+            ((.status.numberReady // 0 | tostring) + "/" + (.status.desiredNumberScheduled // 0 | tostring)), "" ]
+        elif $k == "job" then
+          [ $k + "/" + .metadata.name, ((.status.succeeded // 0 | tostring) + " succeeded"), "" ]
+        else
+          [ $k + "/" + .metadata.name,
+            ((.status.readyReplicas // 0 | tostring) + "/" + (.spec.replicas // 0 | tostring)), "" ]
+        end | [(if $k == "pod" then "1" else "0" end)] + . | @tsv' | sort | cut -f2-)
+  [ -n "$rows" ] || die "nothing to tail in $CTX/$NS"
+  sel=$(printf '%s\n' "$rows" | awk -F'\t' '{ printf "%s\t%-58s %-12s %s\n", $1, $1, $2, $3 }' |
+    REGIS_CTX="$CTX" REGIS_NS="$NS" fz --multi --delimiter='\t' --with-nth=2.. \
+      --header="$(target_banner)
+Logs · tab: select several · enter: follow" \
+      --preview="'$REGIS_BIN' _logpreview {1}" --preview-window=down,55%,border-top,follow) || exit 0
+  while IFS=$'\t' read -r ref _; do
+    [ -n "$ref" ] && refs+=("$ref")
+  done <<EOF
+$sel
+EOF
+  [ ${#refs[@]} -gt 0 ] && open_logs "${refs[@]}"
+  return 0
+}
+
+cmd__logpreview() {
+  CTX=$REGIS_CTX
+  kc logs -n "$REGIS_NS" "$1" --tail=40 --all-containers --prefix --request-timeout=6s 2>&1
+}
+
+# Native multi-pod tail: one colour per pod, follows pods as they come and go.
+#   regis tail [-n NS] [-g REGEX] REF…      REF: pod/x deployment/y sts/z job/j svc/s
+cmd_tail() {
+  need_target
+  local grep_re="" refs=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -g | --grep) grep_re=$2; shift 2 ;;
+      -n | --namespace) NS=$2; shift 2 ;;
+      -*) die "regis tail: unknown option $1 (usage: regis tail [-n NAMESPACE] [-g REGEX] REF…)" ;;
+      *) refs+=("$1"); shift ;;
+    esac
+  done
+  [ ${#refs[@]} -gt 0 ] || die "usage: regis tail [-n NAMESPACE] [-g REGEX] pod/NAME | deployment/NAME …"
+
+  # Resolve every ref to either a fixed pod or a label selector, once.
+  local fixed=() selectors=() ref sel
+  for ref in "${refs[@]}"; do
+    case "$ref" in
+      pod/*) fixed+=("${ref#pod/}") ;;
+      */*)
+        sel=$(kc get "$ref" -n "$NS" -o json --request-timeout=10s 2>/dev/null |
+          jq -r '(.spec.selector.matchLabels // .spec.selector // {}) | to_entries | map("\(.key)=\(.value)") | join(",")')
+        [ -n "$sel" ] || die "can't find the pods behind $ref in $CTX/$NS"
+        selectors+=("$sel")
+        ;;
+      *) fixed+=("$ref") ;;
+    esac
+  done
+
+  local palette=(36 33 32 35 34 96 93 92 95 94 91) names=() pids=() i idx
+  # shellcheck disable=SC2046
+  trap 'kill $(jobs -p) 2>/dev/null; exit 0' INT TERM HUP
+  # shellcheck disable=SC2046
+  trap 'kill $(jobs -p) 2>/dev/null' EXIT
+  say "${C_DIM}── tailing ${refs[*]} in ⎈ $CTX/$NS · ctrl-c to stop ──${C_OFF}"
+
+  local first=1 pods p phase since
+  while :; do
+    pods=$(
+      {
+        for p in ${fixed[@]+"${fixed[@]}"}; do
+          kc get pod "$p" -n "$NS" --no-headers -o custom-columns=N:.metadata.name,P:.status.phase --request-timeout=8s 2>/dev/null
+        done
+        for sel in ${selectors[@]+"${selectors[@]}"}; do
+          kc get pods -n "$NS" -l "$sel" --no-headers -o custom-columns=N:.metadata.name,P:.status.phase --request-timeout=8s 2>/dev/null
+        done
+      } | sort -u
+    )
+    while read -r p phase; do
+      [ -n "$p" ] || continue
+      [ "$phase" = Pending ] && continue
+      idx=-1
+      for i in "${!names[@]}"; do [ "${names[$i]}" = "$p" ] && idx=$i; done
+      if [ "$idx" -ge 0 ]; then
+        # Known pod: reattach only if its stream died while it is still running.
+        kill -0 "${pids[$idx]}" 2>/dev/null && continue
+        [ "$phase" = Running ] || continue
+        since="--since=10s"
+      else
+        idx=${#names[@]}
+        names[idx]=$p
+        since="--tail=$REGIS_TAIL_LINES"
+        [ -n "$first" ] || say "${C_GRN}+ $p${C_OFF}"
+      fi
+      # Run kubectl itself as the job (not a function's subshell) so that
+      # stopping the job stops kubectl, which closes the pipe and ends awk.
+      "$KUBECTL" --context "$CTX" logs -f "$since" --all-containers --prefix -n "$NS" "$p" 2>/dev/null |
+        awk -v c="${palette[$((idx % ${#palette[@]}))]}" -v re="$grep_re" '
+          {
+            line = $0; who = ""
+            if (match(line, /^\[pod\/[^\/]+\/[^\]]+\] /)) {
+              who = substr(line, 6, RLENGTH - 7); line = substr(line, RLENGTH + 1)
+              split(who, a, "/"); who = a[1] " \033[2m" a[2]
+            }
+            if (re != "" && line !~ re) next
+            printf "\033[%sm%s\033[0m %s\n", c, who, line
+            fflush()
+          }' &
+      pids[idx]=$!
+    done <<EOF
+$pods
+EOF
+    first=""
+    # Sleep in the background so a signal is handled at once, not after it.
+    sleep 5 &
+    wait $!
+  done
+}
+
+# ───────────────────────────────── watch ───────────────────────────────────
+
+use_viddy() {
+  case "$REGIS_WATCH" in
+    viddy) return 0 ;;
+    native) return 1 ;;
+    *) have viddy ;;
+  esac
+}
+
+# Native watch: rerun a command and highlight what changed since last time.
+#   regis watch [-n SECONDS] [--] COMMAND…
+cmd_watch() {
+  local interval=2
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) interval=$2; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "usage: regis watch [-n SECONDS] COMMAND…"
+  load_pane
+  local dir prev cur size rows cols key paused="" banner=""
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/regis-watch.XXXXXX")
+  prev="$dir/prev" cur="$dir/cur"
+  : >"$prev"
+  [ -n "$CTX" ] && banner="⎈ $CTX/$NS"
+  printf '\033[?1049h\033[?25l'
+  trap 'printf "\033[?25h\033[?1049l"; rm -rf "$dir"' EXIT
+  trap 'exit 0' INT TERM
+  local n=0
+  while :; do
+    if [ -z "$paused" ]; then
+      "$@" >"$cur" 2>&1
+      n=$((n + 1))
+    fi
+    size=$(stty size </dev/tty 2>/dev/null) || size="40 120"
+    rows=${size% *} cols=${size#* }
+    # A terminal that reports no size (some ssh and CI ptys) gets a default.
+    if ! [ "$rows" -ge 5 ] 2>/dev/null || ! [ "$cols" -ge 20 ] 2>/dev/null; then rows=40 cols=120; fi
+    printf '\033[H%s%s every %ss: %s%s\033[K\n' "$C_DIM" "${paused:+[paused] }" "$interval" "$*" "$C_OFF"
+    printf '%s%s  %s  ·  q quit · space pause%s\033[K\n' "$C_DIM" "$banner" "$(date +%H:%M:%S)" "$C_OFF"
+    # Highlight the part of each line that differs from the previous run.
+    awk -v prevfile="$prev" -v max="$((rows - 3))" -v cols="$cols" -v first="$n" '
+      BEGIN { while ((getline l < prevfile) > 0) old[++m] = l }
+      NR > max { exit }
+      {
+        line = substr($0, 1, cols - 1)
+        o = substr(old[NR], 1, cols - 1)
+        if (first > 1 && line != o) {
+          a = 1
+          while (a <= length(line) && a <= length(o) && substr(line, a, 1) == substr(o, a, 1)) a++
+          i = length(line); j = length(o)
+          while (i >= a && j >= a && substr(line, i, 1) == substr(o, j, 1)) { i--; j-- }
+          if (i < a) i = a
+          line = substr(line, 1, a - 1) "\033[7m" substr(line, a, i - a + 1) "\033[27m" substr(line, i + 1)
+        }
+        printf "%s\033[K\n", line
+      }' "$cur"
+    printf '\033[J'
+    [ -z "$paused" ] && cp "$cur" "$prev"
+    key=""
+    IFS= read -rsn1 -t "$interval" key </dev/tty 2>/dev/null
+    case "$key" in
+      q | Q) exit 0 ;;
+      " ") if [ -n "$paused" ]; then paused=""; else paused=1; fi ;;
+    esac
+  done
+}
+
+open_watch() { # LABEL COMMAND…
+  local label=$1
+  shift
+  if use_viddy; then
+    spawn_quiet right "$label" false 50 viddy -d -n 2s -- "$@"
+  else
+    spawn_quiet right "$label" false 50 "$REGIS_BIN" watch -- "$@"
+  fi
+}
+
+cmd_w() {
+  need_target
+  local what="$*"
+  if [ -z "$what" ]; then
+    local out
+    out=$(printf '%s\n%s\n%s\n' "$KINDS" "top pods" "top nodes" |
+      fz --print-query --header="$(target_banner)
+Watch · pick a kind, or type any 'kubectl get' arguments (e.g. pods -l app=api)") || true
+    what=$(printf '%s\n' "$out" | sed -n 2p)
+    [ -n "$what" ] || what=$(printf '%s\n' "$out" | sed -n 1p)
+    [ -n "$what" ] || exit 0
+  fi
+  # shellcheck disable=SC2086
+  case "$what" in
+    top\ *) open_watch "watch $what" kubectl --context "$CTX" -n "$NS" $what ;;
+    *) open_watch "watch $what" kubectl --context "$CTX" -n "$NS" get $what -o wide ;;
+  esac
+}
+
+cmd_events() {
+  need_target
+  if [ "${1:-}" = -A ]; then
+    spawn_quiet right "events (all namespaces)" false 50 kubectl --context "$CTX" events --all-namespaces --watch
+  else
+    spawn_quiet right "events" false 50 kubectl --context "$CTX" -n "$NS" events --watch
+  fi
+}
+
+# ─────────────────────────── shell & port-forward ──────────────────────────
+
+open_shell() { # POD [CONTAINER]
+  local pod=$1 container=${2:-} list
+  if [ -z "$container" ]; then
+    list=$(kc get pod "$pod" -n "$NS" -o jsonpath='{range .spec.containers[*]}{.name}{"\n"}{end}' --request-timeout=8s 2>/dev/null)
+    if [ "$(printf '%s\n' "$list" | grep -c .)" -gt 1 ]; then
+      container=$(printf '%s\n' "$list" | fz --header="Container in $pod") || return 0
+    else
+      container=$list
+    fi
+  fi
+  guard_precheck kubectl --context "$CTX" -n "$NS" exec "$pod" || { pause_inline; return 1; }
+  spawn_quiet below "sh $pod" true 45 "$SHIMS/kubectl" --context "$CTX" -n "$NS" exec -it "$pod" \
+    ${container:+-c "$container"} -- sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'
+}
+
+cmd_sh() {
+  need_target
+  local pod="${1:-}"
+  if [ -z "$pod" ]; then
+    pod=$(kc get pods -n "$NS" --field-selector=status.phase=Running --request-timeout=15s 2>&1 |
+      REGIS_CTX="$CTX" REGIS_NS="$NS" fz --header-lines=1 \
+        --header="$(target_banner)
+Shell · enter: exec into the pod" \
+        --preview="'$REGIS_BIN' _logpreview pod/{1}" --preview-window=down,45%,border-top,follow | awk '{print $1}')
+    [ -n "$pod" ] || exit 0
+  fi
+  open_shell "$pod" "${2:-}"
+}
+
+open_forward() { # service/NAME | pod/NAME …
+  local ref=$1 ports port lport
+  ref=$(log_ref "${ref%%/*}" "${ref#*/}")
+  ports=$(kc get "$ref" -n "$NS" -o json --request-timeout=8s 2>/dev/null |
+    jq -r 'if .kind == "Service" then .spec.ports[]? | "\(.port)\t\(.name // "")"
+           else (.spec.template.spec // .spec).containers[]?.ports[]? | "\(.containerPort)\t\(.name // "")" end')
+  if [ -z "$ports" ]; then
+    printf 'No ports declared on %s. Remote port: ' "$ref" >&2
+    read -r port </dev/tty
+  elif [ "$(printf '%s\n' "$ports" | grep -c .)" -gt 1 ]; then
+    port=$(printf '%s\n' "$ports" | fz --header="Port on $ref" | cut -f1)
+  else
+    port=$(printf '%s\n' "$ports" | cut -f1)
+  fi
+  [ -n "$port" ] || return 0
+  lport=$port
+  [ "$port" -lt 1024 ] 2>/dev/null && lport=$((port + 8000))
+  printf 'Local port [%s]: ' "$lport" >&2
+  local ans
+  read -r ans </dev/tty
+  [ -n "$ans" ] && lport=$ans
+  spawn_quiet below "forward :$lport → $ref:$port" false 20 kubectl --context "$CTX" -n "$NS" port-forward "$ref" "$lport:$port"
+}
+
+cmd_pf() {
+  need_target
+  local ref="${1:-}"
+  if [ -z "$ref" ]; then
+    ref=$(kc get services,pods -n "$NS" -o json --request-timeout=15s 2>/dev/null |
+      jq -r '.items[] | if .kind == "Service"
+          then ["service/" + .metadata.name, ([.spec.ports[]?.port | tostring] | join(","))]
+          else ["pod/" + .metadata.name, ([.spec.containers[].ports[]?.containerPort | tostring] | join(","))]
+        end | @tsv' | sort -t/ -k1,1r -k2 |
+      awk -F'\t' '{ printf "%s\t%-58s %s\n", $1, $1, $2 }' |
+      fz --delimiter='\t' --with-nth=2.. --header="$(target_banner)
+Port-forward · enter: choose" | cut -f1)
+    [ -n "$ref" ] || exit 0
+  fi
+  open_forward "$ref"
+}
+
+# ──────────────────────────── k9s & the cockpit ────────────────────────────
+
+k9s_args() {
+  K9S=(k9s --context "$CTX" -n "$NS")
+  # k9s can delete with two keystrokes; on prod it is always read-only.
+  [ "$TIER" = prod ] && K9S+=(--readonly)
+}
+
+cmd_k9s() {
+  need_target
+  if have k9s; then
+    k9s_args
+    spawn_quiet tab "k9s" true 50 "${K9S[@]}"
+  else
+    spawn_quiet tab "browse" true 50 "$REGIS_BIN" get pods
+  fi
+}
+
+# One tab per cluster: explorer on the left, events and a shell on the right.
+cmd_cockpit() {
+  need_target
+  if ! in_rex; then die "the cockpit layout needs Rex (run this inside a Rex pane)"; fi
+  local right
+  if have k9s; then
+    k9s_args
+    spawn_quiet tab "" true 50 "${K9S[@]}"
+  else
+    spawn_quiet tab "" true 50 "$REGIS_BIN" get pods
+  fi
+  ANCHOR=$LAST_BLOCK
+  spawn_quiet right "" true 42
+  right=$LAST_BLOCK
+  ANCHOR=$right
+  spawn_quiet above "events" false 40 kubectl --context "$CTX" -n "$NS" events --watch
+  rex --timeout 3s focus "$right" >/dev/null 2>&1
+  focus_after "$right"
+  return 0
+}
+
+# ───────────────────────────── lock & unlock ───────────────────────────────
+
+cmd_unlock() {
+  load_pane || die "this isn't a k8s pane — open one with: regis tab"
+  [ "$TIER" = prod ] || { say "$(target_banner) — not a prod context, nothing to unlock."; pause; return 0; }
+  local mins=${1:-$REGIS_UNLOCK_MINUTES} ans
+  [ -t 0 ] || die "unlocking needs a person at a terminal"
+  say ""
+  say " ${C_RED}${C_BLD}Unlock writes on ⎈ $CTX${C_OFF} for $mins minutes, in this pane only."
+  say " kubectl/helm will be able to change and delete things in production."
+  printf ' Type the context name to confirm: ' >&2
+  read -r ans
+  if [ "$ans" != "$CTX" ]; then
+    say " that doesn't match — still read-only."
+    pause
+    return 1
+  fi
+  UNLOCK_UNTIL=$(($(date +%s) + mins * 60))
+  meta_write
+  decorate
+  say " ${C_RED}unlocked until $(clock "$UNLOCK_UNTIL").${C_OFF} Run 'regis lock' when you're done."
+  [ -n "${REGIS_POPUP:-}" ] && sleep 1
+  return 0
+}
+
+cmd_lock() {
+  load_pane || return 0
+  UNLOCK_UNTIL=""
+  meta_write
+  decorate
+  [ -z "${REGIS_POPUP:-}" ] && say "$(target_banner)"
+  return 0
+}
+
+# ────────────────────────────── information ────────────────────────────────
+
+cmd_status() {
+  if load_pane; then
+    say "$(target_banner)"
+    say "${C_DIM}kubeconfig${C_OFF} $BASE ${C_DIM}(pane overlay: $PANE/kubeconfig)${C_OFF}"
+  else
+    kubectl_bin
+    local c
+    c=$("$KUBECTL" config current-context 2>/dev/null)
+    # shellcheck disable=SC2016
+    say "not a k8s pane${c:+ — the shared kubeconfig points at '$c' [$(tier_of "$c")]}"
+  fi
+}
+
+cmd_tier() {
+  need jq
+  kubectl_bin
+  case "${1:-}" in
+    set)
+      [ $# -eq 3 ] || die "usage: regis tier set CONTEXT prod|shared|local"
+      case "$3" in prod | shared | local) ;; *) die "a tier is prod, shared or local" ;; esac
+      mkdir -p "$CONFIG"
+      touch "$CONFIG/tiers"
+      awk -v c="$2" '$1 != c' "$CONFIG/tiers" >"$CONFIG/tiers.tmp"
+      printf '%s %s\n' "$2" "$3" >>"$CONFIG/tiers.tmp"
+      mv "$CONFIG/tiers.tmp" "$CONFIG/tiers"
+      say "$2 is now $(tier_color "$3")$3$C_OFF"
+      ;;
+    "")
+      KUBECONFIG="$BASE" "$KUBECTL" config get-contexts -o name 2>/dev/null | while read -r c; do
+        t=$(tier_of "$c")
+        printf '%s%-7s%s %s\n' "$(tier_color "$t")" "$t" "$C_OFF" "$c"
+      done
+      ;;
+    *) tier_of "$1" ;;
+  esac
+}
+
+cmd_doctor() {
+  local t ok=0
+  say "${C_BLD}regis $REGIS_VERSION${C_OFF}  $REGIS_DIR"
+  for t in kubectl fzf jq; do
+    if have "$t"; then say "  ${C_GRN}✓${C_OFF} $t ${C_DIM}$(command -v "$t")${C_OFF}"; else say "  ${C_RED}✗ $t (required)${C_OFF}"; ok=1; fi
+  done
+  for t in rex k9s stern viddy bat helm; do
+    if real_bin "$t" >/dev/null; then say "  ${C_GRN}✓${C_OFF} $t ${C_DIM}$(real_bin "$t")${C_OFF}"; else say "  ${C_DIM}– $t (optional)${C_OFF}"; fi
+  done
+  say "  kubeconfig: $BASE"
+  if have kubectl; then
+    local n
+    n=$(KUBECONFIG="$BASE" kubectl config get-contexts -o name 2>/dev/null | grep -c .)
+    say "  contexts: $n"
+    cmd_tier 2>&1 | sed 's/^/    /' >&2
+  fi
+  return $ok
+}
+
+cmd_init() {
+  case "${1:-zsh}" in
+    zsh) printf 'export REGIS_DIR=%q\nsource %q\n' "$REGIS_DIR" "$REGIS_DIR/shell/regis.zsh" ;;
+    bash) printf 'export REGIS_DIR=%q\nsource %q\n' "$REGIS_DIR" "$REGIS_DIR/shell/regis.sh" ;;
+    *) die "usage: regis init zsh|bash" ;;
+  esac
+}
+
+cmd_help() {
+  cat <<EOF
+regis $REGIS_VERSION — a safe Kubernetes cockpit for Rex
+
+  Target (per pane — never touches your shared kubeconfig)
+    regis ctx [NAME]        switch this pane's context      (kubectx)
+    regis ns [NAME]         switch this pane's namespace    (kubens)
+    regis tab [CONTEXT]     open a new tab on a context
+    regis cockpit           explorer + events + shell, in one tab
+    regis status            what this pane points at
+
+  Look
+    regis get [KIND…]       browse a kind; describe, yaml, logs, shell… (k9s)
+    regis logs [REF…]       follow pods and workloads together      (stern)
+    regis w [KIND…]         watch a listing, changes highlighted    (viddy)
+    regis events [-A]       follow events
+    regis k9s               k9s on this target (read-only on prod)
+
+  Touch
+    regis sh [POD]          shell into a pod
+    regis pf [REF]          port-forward a service or pod
+    regis unlock [MIN]      allow writes on a prod context, in this pane
+    regis lock              back to read-only
+
+  Building blocks
+    regis tail [-n NS] [-g RE] REF…  multi-pod log tail
+    regis watch [-n SEC] COMMAND…    rerun a command, highlight changes
+    regis guard --explain kubectl …  show how a command would be judged
+    regis tier [set CONTEXT TIER]    list or pin tiers (prod|shared|local)
+    regis doctor                     check what's installed
+    regis init zsh|bash              shell snippet to guard every shell
+
+  Tiers
+    local   kind/k3d/minikube/orbstack…   nothing asked
+    shared  everything else               deletes show what they hit and ask
+    prod    names matching prod/prd/live  read-only until 'regis unlock'
+EOF
+}
+
+# ───────────────────────────────── main ────────────────────────────────────
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  _* | enter | guard | tail | watch) ;;
+  *)
+    popup_begin
+    trap popup_end EXIT
+    ;;
+esac
+case "$cmd" in
+  enter) cmd_enter "$@" ;;
+  guard) cmd_guard "$@" ;;
+  ctx | context) cmd_ctx "$@" ;;
+  ns | namespace) cmd_ns "$@" ;;
+  tab) cmd_tab "$@" ;;
+  get | browse) cmd_get "$@" ;;
+  logs | log) cmd_logs "$@" ;;
+  tail) cmd_tail "$@" ;;
+  w) cmd_w "$@" ;;
+  watch) cmd_watch "$@" ;;
+  events) cmd_events "$@" ;;
+  sh | shell | exec) cmd_sh "$@" ;;
+  pf | forward | port-forward) cmd_pf "$@" ;;
+  k9s) cmd_k9s "$@" ;;
+  cockpit) cmd_cockpit "$@" ;;
+  unlock) cmd_unlock "$@" ;;
+  lock) cmd_lock "$@" ;;
+  status) cmd_status "$@" ;;
+  tier | tiers) cmd_tier "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  init) cmd_init "$@" ;;
+  sync) sync_pane ;;
+  _ctxinfo) cmd__ctxinfo "$@" ;;
+  _nsinfo) cmd__nsinfo "$@" ;;
+  _list) cmd__list "$@" ;;
+  _act) cmd__act "$@" ;;
+  _toggle_allns) cmd__toggle_allns "$@" ;;
+  _logpreview) cmd__logpreview "$@" ;;
+  version | --version) echo "regis $REGIS_VERSION" ;;
+  help | -h | --help) cmd_help ;;
+  *) die "unknown command '$cmd' (try: regis help)" ;;
+esac

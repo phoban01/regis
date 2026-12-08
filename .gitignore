@@ -1,0 +1,8 @@
+# nix build output
+result
+result-*
+
+# files a shell or an interrupted update may leave behind
+.zcompdump*
+*.new
+*.tmp
