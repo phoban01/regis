@@ -21,6 +21,10 @@ _regis_prompt() {
   if [ -r "$REGIS_PANE/meta" ] && [ -r "$REGIS_PANE/kubeconfig" ] &&
     [ "$(<"$REGIS_PANE/kubeconfig")" != "$(cat "$REGIS_PANE/kubeconfig.seen" 2>/dev/null)" ]; then
     command "$REGIS_DIR/bin/regis" sync
+  elif [ -z "$REGIS_PANE" ] && [ -n "$REGIS_STRICT_KUBECONFIG" ] && [ -s "$REGIS_STRICT_KUBECONFIG" ]; then
+    # Strict panes: a tool wrote a new cluster where KUBECONFIG points here.
+    # Have regis move it into your real kubeconfig.
+    command "$REGIS_DIR/bin/regis" sync
   fi
   [ "$REGIS_PROMPT" != off ] && [ -r "$REGIS_PANE/meta" ] || return 0
   local k v ctx ns tier until color=33 lock=""

@@ -97,6 +97,9 @@ To see how any command would be judged without running it:
 regis guard --explain kubectl --context prod-eu delete pod x
 ```
 
+A command that brings its own kubeconfig (`--kubeconfig other.yaml`) is judged
+by the context that file points at, not by the pane's.
+
 ### What the guard is not
 
 It is a seatbelt against mistakes, not access control. It checks `kubectl` and
@@ -137,6 +140,7 @@ REGIS_UNLOCKED_BG='#5c1018'   # … while unlocked
 REGIS_LOGS=auto               # auto | native | stern
 REGIS_WATCH=auto              # auto | native | viddy
 REGIS_READ_VERBS='neat tree'  # kubectl plugins that only read
+REGIS_STRICT_PANES=           # 1: only regis panes reach shared and prod clusters; all: local too
 REGIS_PROMPT=right            # right | left | off   (set in your shell's environment)
 ```
 
@@ -149,10 +153,52 @@ shell you start, add to `.zshrc` (or `init bash` for `.bashrc`):
 eval "$(~/.config/rex/regis/bin/regis init zsh)"
 ```
 
+### Strict panes
+
+A pane that isn't a regis pane still has your whole kubeconfig in reach, with
+no tier check and no label. To make a regis pane the only way to a cluster,
+guard every shell as above and add to `~/.config/regis/config`:
+
+```sh
+REGIS_STRICT_PANES=1
+```
+
+Put the `regis init` line after anything in your shell's startup that sets
+`KUBECONFIG`. Then, in a pane that isn't a regis pane:
+
+- `KUBECONFIG` points at a file that doesn't exist, so k9s, a Go client or a
+  `kubectl` run by absolute path find no cluster at all.
+- `kubectl` and `helm` are refused, with a message that says where to go
+  instead. That holds for what you type and for what a script or an agent
+  started in that pane runs.
+- Local clusters stay in reach through `kubectl` and `helm`, so
+  `kind create cluster && kubectl apply -f …` still works from any shell.
+  `REGIS_STRICT_PANES=all` closes those off too.
+- What never talks to a cluster still runs: `kubectl config view`,
+  `kubectl kustomize`, `helm template`, `helm repo …`, anything with `--help`.
+- A context is chosen with `regis ctx`, which gives you a labelled pane.
+  `kubectl config use-context` is refused, except onto a local cluster.
+- A cluster added there by `kind`, `gcloud` or `aws eks update-kubeconfig` is
+  moved into your real kubeconfig, as it is in a regis pane.
+
+For one command on a shared cluster, `REGIS_ALLOW_UNSCOPED=1 kubectl …` lets
+it through with that tier's usual rules. Nothing lets prod through: open a
+pane on it. A command that names its cluster directly (`--server`,
+`--cluster`) is refused as well, since there is no context to judge it by.
+
+Strict panes apply inside Rex. Set `REGIS_STRICT_OUTSIDE_REX=1` to have them
+in every terminal. `regis status` and `regis doctor` say whether they're on.
+
+A shell that doesn't run `regis init` isn't covered: Rex has no setting for
+the environment of new panes, so the shell's startup file is the only place
+to do this. And like the rest of the guard, it is a seatbelt, not access
+control.
+
 ## Tests
 
 ```sh
 test/guard.sh                      # how the guard judges ~70 commands
 test/adopt.sh                      # other tools writing to a pane's kubeconfig
+test/strict.sh                     # strict panes, in a shell set up by regis init
 BASH_BIN=/bin/bash test/guard.sh   # the same on macOS's bash 3.2
 ```

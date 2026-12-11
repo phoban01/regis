@@ -62,6 +62,10 @@ _regis_precmd() {
       [[ "$(<$REGIS_PANE/kubeconfig)" == "$(cat $REGIS_PANE/kubeconfig.seen 2>/dev/null)" ]] ||
         command $REGIS_DIR/bin/regis sync
     fi
+  elif [[ -n $REGIS_STRICT_KUBECONFIG && -s $REGIS_STRICT_KUBECONFIG ]]; then
+    # Strict panes: a tool wrote a new cluster where KUBECONFIG points here.
+    # Have regis move it into your real kubeconfig.
+    command $REGIS_DIR/bin/regis sync
   fi
   _regis_segment
   [[ -n $REGIS_PS ]] || return 0

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks how the guard judges commands. Needs no cluster: it builds a
-# kubeconfig with one context per tier and only asks the guard to explain.
+# Checks how the guard judges commands. Needs kubectl but no cluster: it
+# builds a kubeconfig with one context per tier and only asks the guard to
+# explain.
 #   test/guard.sh            run with the default bash
 #   BASH_BIN=/bin/bash test/guard.sh
 set -u
@@ -21,7 +22,7 @@ expect() {
   [ "$tool" = helm ] && out=$(regis guard --explain helm --kube-context "$ctx" "$@" 2>&1)
   n=$((n+1))
   case "$out" in
-    *"class=$class "*"decision=$decision") ;;
+    *"class=$class "*"decision=$decision" | *"class=$class "*"decision=$decision reason="*) ;;
     *) fail=$((fail+1)); printf 'FAIL [%s] %s %s\n     want class=%s decision=%s\n     got  %s\n' "$ctx" "$tool" "$*" "$class" "$decision" "$out" ;;
   esac
 }
@@ -82,8 +83,79 @@ expect prod-eu read    allow -- kubectl -v 6 get pods
 # arguments after -- belong to the program being run, not to kubectl
 expect staging-eu write allow -- kubectl exec api-1 -- rm -rf --force /tmp/x
 
+# tab completion asks the cluster for names; it must work on a locked pane
+expect prod-eu read allow -- kubectl __complete get pods ""
+
 # kubeconfig edits are not cluster writes
 expect prod-eu config allow -- kubectl config set-context --current --namespace=x
+
+# a command that brings its own kubeconfig is judged by that file's context
+mkdir -p "$tmp/pane-local" "$tmp/pane-prod"
+printf 'context=kind-dev\nnamespace=default\ntier=local\n' >"$tmp/pane-local/meta"
+printf 'context=prod-eu\nnamespace=default\ntier=prod\n' >"$tmp/pane-prod/meta"
+KUBECONFIG="$tmp/other" kubectl config set-context prod-eu --cluster c --user u >/dev/null
+KUBECONFIG="$tmp/other" kubectl config use-context prod-eu >/dev/null
+# want DECISION[ reason=…] -- TOOL ARGS…   judged as given, with the caller's environment
+want() {
+  local decision=$1; shift 2
+  local out; out=$(regis guard --explain "$@" 2>&1)
+  n=$((n+1))
+  case "$out" in
+    *"decision=$decision") ;;
+    *) fail=$((fail+1)); printf 'FAIL %s\n     want decision=%s\n     got  %s\n' "$*" "$decision" "$out" ;;
+  esac
+}
+REGIS_PANE="$tmp/pane-local" want "allow"                   -- kubectl delete pod x
+REGIS_PANE="$tmp/pane-local" want "deny reason=prod-locked" -- kubectl --kubeconfig "$tmp/other" delete pod x
+REGIS_PANE="$tmp/pane-local" want "deny reason=prod-locked" -- kubectl --kubeconfig="$tmp/other" delete pod x
+
+# strict panes: inside Rex, outside a regis pane, only local clusters are in reach
+export REX_BLOCK=block:test REGIS_STRICT_PANES=1
+want "deny reason=strict-panes" -- kubectl --context prod-eu get pods
+want "deny reason=strict-panes" -- kubectl --context staging-eu get pods
+want "deny reason=strict-panes" -- kubectl --context staging-eu apply -f x.yaml
+want "deny reason=strict-panes" -- helm --kube-context prod-eu list
+want "deny reason=strict-panes" -- kubectl get pods                       # no context at all
+want "deny reason=strict-panes" -- kubectl --kubeconfig "$tmp/other" get pods
+want "allow"                    -- kubectl --context kind-dev get pods
+want "allow"                    -- kubectl --context kind-dev delete ns shop
+want "allow"                    -- helm --kube-context kind-dev uninstall api
+# …a cluster named directly can't be judged, so it is refused
+want "deny reason=strict-panes" -- kubectl --server https://10.0.0.1 get pods
+want "deny reason=strict-panes" -- kubectl -s https://10.0.0.1 --context kind-dev get pods
+want "deny reason=strict-panes" -- kubectl --context kind-dev --cluster other get pods
+# …what never talks to a cluster runs anyway
+want "allow" -- kubectl version --client
+want "allow" -- kubectl --context prod-eu get pods --help
+want "allow" -- kubectl kustomize ./overlay
+want "allow" -- helm template api ./chart
+want "allow" -- helm repo update
+# …kubeconfig entries can be looked at and edited, but a context is chosen with regis
+want "allow"                    -- kubectl config get-contexts
+want "allow"                    -- kubectl config set-context x --cluster c --user u
+want "allow"                    -- kubectl config use-context kind-dev
+want "deny reason=strict-panes" -- kubectl config use-context prod-eu
+want "deny reason=strict-panes" -- kubectl config use-context staging-eu
+# …one command at a time can be let through, with the tier's own rules, never on prod
+REGIS_ALLOW_UNSCOPED=1 want "allow"                    -- kubectl --context staging-eu get pods
+REGIS_ALLOW_UNSCOPED=1 want "allow"                    -- kubectl --context staging-eu apply -f x.yaml
+REGIS_ALLOW_UNSCOPED=1 want "confirm"                  -- kubectl --context staging-eu delete pod x
+REGIS_ALLOW_UNSCOPED=1 want "deny reason=strict-panes" -- kubectl --context prod-eu get pods
+REGIS_ALLOW_UNSCOPED=1 want "deny reason=strict-panes" -- kubectl --server https://10.0.0.1 get pods
+# …"all" closes local clusters off too
+REGIS_STRICT_PANES=all want "deny reason=strict-panes" -- kubectl --context kind-dev get pods
+REGIS_STRICT_PANES=all want "deny reason=strict-panes" -- kubectl config use-context kind-dev
+REGIS_STRICT_PANES=all REGIS_ALLOW_UNSCOPED=1 want "allow" -- kubectl --context kind-dev delete ns shop
+REGIS_STRICT_PANES=all REGIS_ALLOW_UNSCOPED=1 want "deny reason=strict-panes" -- kubectl --context prod-eu get pods
+# …a regis pane is judged the way it always was
+REGIS_PANE="$tmp/pane-prod" want "allow"                   -- kubectl get pods
+REGIS_PANE="$tmp/pane-prod" want "deny reason=prod-locked" -- kubectl delete pod x
+REGIS_PANE="$tmp/pane-local" want "allow"                  -- kubectl --context staging-eu get pods
+# …and so is everything outside Rex, unless you ask for it there too
+unset REX_BLOCK
+want "allow"                    -- kubectl --context prod-eu get pods
+REGIS_STRICT_OUTSIDE_REX=1 want "deny reason=strict-panes" -- kubectl --context prod-eu get pods
+unset REGIS_STRICT_PANES
 
 # an explicit pin beats the name
 regis tier set staging-eu prod >/dev/null 2>&1
