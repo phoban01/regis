@@ -51,7 +51,8 @@ terminal you're in.
 kubeconfig. Each k8s pane gets a small overlay file that names its context and
 namespace and sits ahead of your real kubeconfig in `$KUBECONFIG`. Switching in
 one pane can't change what another pane, a script, or your editor is pointed
-at. The overlay holds no credentials.
+at. The overlay holds no credentials. It is kept for as long as the pane is
+open, and cleared a couple of weeks after the pane has closed.
 
 Tools that add a cluster from inside a pane (`kind create cluster`, `gcloud …
 get-credentials`, `aws eks update-kubeconfig`) write to the first kubeconfig
@@ -74,7 +75,7 @@ shows it at the next prompt.
 | --- | --- | --- | --- | --- |
 | `local` | kind, k3d, minikube, orbstack, docker-desktop… | run | run | run |
 | `shared` | everything else | run | run | list what they'd hit, then ask |
-| `prod` | `prod`, `prd`, `production`, `live` (not `non-prod`, `preprod`) | run | refused | refused |
+| `prod` | a word ending in `prod`, `prd` or `production` (`prod-eu`, `acmeprod`), or `live` (not `non-prod`, `preprod`) | run | refused | refused |
 
 `regis tier` shows how your contexts were classified. Pin one that the name
 gets wrong with `regis tier set CONTEXT prod|shared|local`.
@@ -96,6 +97,17 @@ To see how any command would be judged without running it:
 ```sh
 regis guard --explain kubectl --context prod-eu delete pod x
 ```
+
+**A command is judged by where it will run.** That is the pane's context,
+unless the command says otherwise: `--context`, a kubeconfig of its own
+(`--kubeconfig other.yaml`, or `KUBECONFIG=other.yaml kubectl …`), or a cluster
+named directly (`--cluster`, `--server`). A kubeconfig of its own is judged by
+the context that file points at. A cluster named directly is judged by that
+name as well as the context's, and never counts as local. An unlock covers
+none of these: it is for the pane's context, reached the pane's way.
+
+If you point `KUBECONFIG` somewhere else in a pane's shell, the prompt says
+`⎈ KUBECONFIG set by hand` instead of naming a context it no longer knows.
 
 ### What the guard is not
 
@@ -129,7 +141,7 @@ require("regis").setup{
 Shell, in `~/.config/regis/config` (sourced by bash):
 
 ```sh
-REGIS_PROD_PATTERN='(^|[^a-z])(prod|prd|live)([^a-z]|$)'  # regex on the lowercased name
+REGIS_PROD_PATTERN='(prod|prd|production)([^a-z]|$)|(^|[^a-z])live([^a-z]|$)'  # regex on the lowercased name
 REGIS_LOCAL_PATTERN='^(kind-|k3d-|orbstack)'
 REGIS_UNLOCK_MINUTES=15
 REGIS_PROD_BG='#2b1014'       # pane background on prod
@@ -152,7 +164,8 @@ eval "$(~/.config/rex/regis/bin/regis init zsh)"
 ## Tests
 
 ```sh
-test/guard.sh                      # how the guard judges ~70 commands
+test/guard.sh                      # how the guard judges ~100 commands
 test/adopt.sh                      # other tools writing to a pane's kubeconfig
+test/pane.sh                       # a pane runs commands where it judges them; its state; its shell
 BASH_BIN=/bin/bash test/guard.sh   # the same on macOS's bash 3.2
 ```

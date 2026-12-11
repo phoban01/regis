@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks how the guard judges commands. Needs no cluster: it builds a
-# kubeconfig with one context per tier and only asks the guard to explain.
+# Checks how the guard judges commands. Needs kubectl but no cluster: it
+# builds a kubeconfig with one context per tier and only asks the guard to
+# explain.
 #   test/guard.sh            run with the default bash
 #   BASH_BIN=/bin/bash test/guard.sh
 set -u
@@ -82,8 +83,80 @@ expect prod-eu read    allow -- kubectl -v 6 get pods
 # arguments after -- belong to the program being run, not to kubectl
 expect staging-eu write allow -- kubectl exec api-1 -- rm -rf --force /tmp/x
 
+# a flag between a verb and its subcommand doesn't hide the subcommand
+expect prod-eu write   deny  -- kubectl rollout --timeout=30s restart deploy/api
+expect prod-eu destroy deny  -- kubectl rollout -v 5 undo deploy/api
+expect prod-eu read    allow -- kubectl rollout -v 5 status deploy/api
+expect prod-eu write   deny  -- kubectl rollout -v 5 deploy/api
+expect prod-eu write   deny  -- kubectl auth --as bob reconcile -f x.yaml
+expect prod-eu read    allow -- kubectl auth --as bob can-i delete pods
+expect prod-eu read    allow -- kubectl config -v 5 view
+expect prod-eu config  allow -- kubectl config --user u use-context staging-eu
+# of two --dry-run flags the last one counts, as it does to kubectl
+expect prod-eu write   deny  -- kubectl apply -f x.yaml --dry-run=client --dry-run=none
+expect prod-eu read    allow -- kubectl apply -f x.yaml --dry-run=none --dry-run=server
+
 # kubeconfig edits are not cluster writes
 expect prod-eu config allow -- kubectl config set-context --current --namespace=x
+
+# a cluster named directly is judged by that name too, and is never local
+expect kind-dev   destroy deny    -- kubectl --cluster prod-eu delete pod x
+expect kind-dev   destroy deny    -- kubectl delete pod x --cluster=prod-eu
+expect kind-dev   destroy deny    -- kubectl delete pod x --server https://api.prod.example.com
+expect kind-dev   destroy confirm -- kubectl --server https://10.0.0.1:6443 delete pod x
+expect kind-dev   destroy confirm -- kubectl -s https://10.0.0.1:6443 delete pod x
+expect kind-dev   destroy confirm -- kubectl delete pod x --cluster staging-eu
+expect kind-dev   write   deny    -- helm upgrade api ./chart --kube-apiserver https://api.prod.example.com
+expect staging-eu write   allow   -- kubectl --cluster staging-eu apply -f x.yaml
+
+# in a pane a command is judged by where it will really run
+mkdir -p "$tmp/pane-local" "$tmp/pane-prod" "$tmp/pane-unlocked"
+printf 'context=kind-dev\nnamespace=default\ntier=local\n' >"$tmp/pane-local/meta"
+printf 'context=prod-eu\nnamespace=default\ntier=prod\n' >"$tmp/pane-prod/meta"
+printf 'context=prod-eu\nnamespace=default\ntier=prod\nunlock_until=%s\n' "$(($(date +%s) + 600))" >"$tmp/pane-unlocked/meta"
+KUBECONFIG="$tmp/other" kubectl config set-context prod-eu --cluster c --user u >/dev/null
+KUBECONFIG="$tmp/other" kubectl config use-context prod-eu >/dev/null
+KUBECONFIG="$tmp/kind" kubectl config set-context kind-dev --cluster c --user u >/dev/null
+KUBECONFIG="$tmp/kind" kubectl config use-context kind-dev >/dev/null
+# want DECISION -- TOOL ARGS…   judged as given, with the caller's environment
+want() {
+  local decision=$1; shift 2
+  local out; out=$(regis guard --explain "$@" 2>&1)
+  n=$((n+1))
+  case "$out" in
+    *"decision=$decision" | *"decision=$decision reason="*) ;;
+    *) fail=$((fail+1)); printf 'FAIL %s\n     want decision=%s\n     got  %s\n' "$*" "$decision" "$out" ;;
+  esac
+}
+# pane NAME want …   as inside that pane: its state, and its kubeconfig first
+pane() {
+  local p="$tmp/pane-$1"; shift
+  REGIS_PANE="$p" KUBECONFIG="$p/kubeconfig:$tmp/config" "$@"
+}
+pane local    want allow   -- kubectl delete pod x
+pane prod     want deny    -- kubectl delete pod x
+pane unlocked want confirm -- kubectl delete pod x
+pane unlocked want allow   -- kubectl apply -f x.yaml
+# …a command that brings its own kubeconfig is judged by that file's context
+pane local    want deny    -- kubectl --kubeconfig "$tmp/other" delete pod x
+pane local    want deny    -- kubectl --kubeconfig="$tmp/other" delete pod x
+pane prod     want allow   -- kubectl --kubeconfig "$tmp/kind" delete pod x
+# …and so is one started with KUBECONFIG pointed somewhere else
+REGIS_PANE="$tmp/pane-local" KUBECONFIG="$tmp/other" want deny  -- kubectl delete pod x
+REGIS_PANE="$tmp/pane-prod"  KUBECONFIG="$tmp/kind"  want allow -- kubectl delete pod x
+# …an unlock is for the pane's own context, reached the pane's own way
+pane unlocked want deny -- kubectl --kubeconfig "$tmp/other" delete pod x
+REGIS_PANE="$tmp/pane-unlocked" KUBECONFIG="$tmp/other" want deny -- kubectl delete pod x
+pane unlocked want deny -- kubectl --cluster prod-us delete pod x --context staging-eu
+
+# names that end in prod are prod; ones that only contain the letters are not
+tiers=""
+for c in acmeprod eu1prod myProd prod-eu k8s-prd production-1 live-eu product-dev nonprod-eu pre-production olive kind-dev; do
+  tiers="$tiers$c=$(regis tier "$c") "
+done
+n=$((n+1))
+want_tiers="acmeprod=prod eu1prod=prod myProd=prod prod-eu=prod k8s-prd=prod production-1=prod live-eu=prod product-dev=shared nonprod-eu=shared pre-production=shared olive=shared kind-dev=local "
+[ "$tiers" = "$want_tiers" ] || { fail=$((fail+1)); printf 'FAIL tiers\n     want %s\n     got  %s\n' "$want_tiers" "$tiers"; }
 
 # an explicit pin beats the name
 regis tier set staging-eu prod >/dev/null 2>&1
