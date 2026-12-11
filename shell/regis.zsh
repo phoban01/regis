@@ -32,6 +32,12 @@ typeset -g REGIS_PS=""
 _regis_segment() {
   REGIS_PS=""
   [[ $REGIS_PROMPT != off && -r $REGIS_PANE/meta ]] || return 0
+  # KUBECONFIG was pointed somewhere else in this shell. kubectl goes there now,
+  # not to the pane's context, and the prompt must not claim otherwise.
+  if [[ ${KUBECONFIG%%:*} != $REGIS_PANE/kubeconfig ]]; then
+    REGIS_PS="%F{yellow}⎈ KUBECONFIG set by hand%f"
+    return 0
+  fi
   local k v ctx ns tier until color=yellow lock=""
   while IFS='=' read -r k v; do
     case $k in
