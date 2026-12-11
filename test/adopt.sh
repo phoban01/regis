@@ -117,5 +117,23 @@ before=$(cksum <"$BASE")
 regis enter -c staging-eu -n other -- "$BASH_BIN" "$here/bin/regis" sync >/dev/null 2>&1
 check "plain switches leave the real kubeconfig alone" "$(cksum <"$BASE")" "$before"
 
+# 5. A tool points the pane's own context at another cluster, as
+#    `aws eks update-kubeconfig --alias` does. That is a change to the context,
+#    not to the pane, so it must reach the real kubeconfig and not be undone.
+repoint() {
+  "$REAL" config set-cluster newcluster --server=https://127.0.0.1:7 >/dev/null
+  "$REAL" config set-credentials newuser --token=new-token >/dev/null
+  "$REAL" config set-context staging-eu --cluster=newcluster --user=newuser >/dev/null
+  "$BASH_BIN" "$here/bin/regis" sync >/dev/null 2>&1
+  "$REAL" config view --minify -o 'jsonpath={.clusters[0].cluster.server} {.contexts[0].context.namespace}'
+}
+export -f repoint
+out=$(regis enter -c staging-eu -n mine -- "$BASH_BIN" -c repoint 2>/dev/null)
+check "re-pointed context: the pane follows it, in its own namespace" "$out" "https://127.0.0.1:7 mine"
+check "re-pointed context: the real kubeconfig has it" \
+  "$(base view -o 'jsonpath={.contexts[?(@.name=="staging-eu")].context.cluster}/{.contexts[?(@.name=="staging-eu")].context.user}')" "newcluster/newuser"
+check "re-pointed context: its own namespace is kept there" \
+  "$(base view -o 'jsonpath={.contexts[?(@.name=="staging-eu")].context.namespace}')" "shop"
+
 printf '%d/%d passed\n' "$pass" "$((pass + fail))"
 [ "$fail" -eq 0 ]
