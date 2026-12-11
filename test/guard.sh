@@ -8,7 +8,7 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export KUBECONFIG="$tmp/config" XDG_STATE_HOME="$tmp/state" XDG_CONFIG_HOME="$tmp/cfg" NO_COLOR=1
-unset REGIS_PANE REGIS_ORIGIN REGIS_BASE_KUBECONFIG REX_BLOCK
+unset REGIS_PANE REGIS_ORIGIN REGIS_BASE_KUBECONFIG REX_BLOCK HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_NAMESPACE
 for c in kind-dev staging-eu prod-eu non-prod-us; do
   kubectl config set-context "$c" --cluster c --user u >/dev/null
 done
@@ -101,21 +101,11 @@ expect prod-eu read    allow -- kubectl apply -f x.yaml --dry-run=none --dry-run
 # kubeconfig edits are not cluster writes
 expect prod-eu config allow -- kubectl config set-context --current --namespace=x
 
-# a cluster named directly is judged by that name too, and is never local
-expect kind-dev   destroy deny    -- kubectl --cluster prod-eu delete pod x
-expect kind-dev   destroy deny    -- kubectl delete pod x --cluster=prod-eu
-expect kind-dev   destroy deny    -- kubectl delete pod x --server https://api.prod.example.com
-expect kind-dev   destroy confirm -- kubectl --server https://10.0.0.1:6443 delete pod x
-expect kind-dev   destroy confirm -- kubectl -s https://10.0.0.1:6443 delete pod x
-expect kind-dev   destroy confirm -- kubectl delete pod x --cluster staging-eu
-expect kind-dev   write   deny    -- helm upgrade api ./chart --kube-apiserver https://api.prod.example.com
-expect staging-eu write   allow   -- kubectl --cluster staging-eu apply -f x.yaml
-
-# in a pane a command is judged by where it will really run
+# three panes to judge from, and two kubeconfigs of someone's own
 mkdir -p "$tmp/pane-local" "$tmp/pane-prod" "$tmp/pane-unlocked"
-printf 'context=kind-dev\nnamespace=default\ntier=local\n' >"$tmp/pane-local/meta"
-printf 'context=prod-eu\nnamespace=default\ntier=prod\n' >"$tmp/pane-prod/meta"
-printf 'context=prod-eu\nnamespace=default\ntier=prod\nunlock_until=%s\n' "$(($(date +%s) + 600))" >"$tmp/pane-unlocked/meta"
+printf 'context=kind-dev\nnamespace=default\ntier=local\nbase=%s\n' "$tmp/config" >"$tmp/pane-local/meta"
+printf 'context=prod-eu\nnamespace=default\ntier=prod\nbase=%s\n' "$tmp/config" >"$tmp/pane-prod/meta"
+printf 'context=prod-eu\nnamespace=default\ntier=prod\nbase=%s\nunlock_until=%s\n' "$tmp/config" "$(($(date +%s) + 600))" >"$tmp/pane-unlocked/meta"
 KUBECONFIG="$tmp/other" kubectl config set-context prod-eu --cluster c --user u >/dev/null
 KUBECONFIG="$tmp/other" kubectl config use-context prod-eu >/dev/null
 KUBECONFIG="$tmp/kind" kubectl config set-context kind-dev --cluster c --user u >/dev/null
@@ -135,6 +125,36 @@ pane() {
   local p="$tmp/pane-$1"; shift
   REGIS_PANE="$p" KUBECONFIG="$p/kubeconfig:$tmp/config" "$@"
 }
+
+# a cluster named directly is judged by that name too, and is never local
+expect kind-dev   destroy deny    -- kubectl --cluster prod-eu delete pod x
+expect kind-dev   destroy deny    -- kubectl delete pod x --cluster=prod-eu
+expect kind-dev   destroy deny    -- kubectl delete pod x --server https://api.prod.example.com
+expect kind-dev   destroy confirm -- kubectl --server https://10.0.0.1:6443 delete pod x
+expect kind-dev   destroy confirm -- kubectl -s https://10.0.0.1:6443 delete pod x
+expect kind-dev   destroy confirm -- kubectl delete pod x --cluster staging-eu
+expect kind-dev   write   deny    -- helm upgrade api ./chart --kube-apiserver https://api.prod.example.com
+expect staging-eu write   allow   -- kubectl --cluster staging-eu apply -f x.yaml
+# …whichever of two such flags looks like prod counts, and so does one with no context beside it
+expect staging-eu destroy deny    -- kubectl --server https://api.prod.example.com --cluster staging-eu delete pod x
+KUBECONFIG=/dev/null want deny    -- kubectl --server https://api.prod.example.com --token x delete pod x
+KUBECONFIG=/dev/null want confirm -- kubectl --server https://10.0.0.1:6443 --token x delete pod x
+# helm takes its context and server from the environment as well
+HELM_KUBECONTEXT=prod-eu want deny -- helm upgrade api ./chart
+HELM_KUBECONTEXT=prod-eu want allow -- helm --kube-context kind-dev upgrade api ./chart
+HELM_KUBEAPISERVER=https://api.prod.example.com want deny -- helm --kube-context kind-dev upgrade api ./chart
+
+# asking for help is not doing it
+expect prod-eu read allow -- kubectl delete --help
+expect prod-eu read allow -- kubectl apply -h
+expect prod-eu read allow -- helm uninstall --help
+expect prod-eu write deny -- kubectl exec api-1 -- ls --help
+# a flag regis doesn't know, with a value, doesn't hide a delete behind it
+expect staging-eu destroy confirm -- kubectl --some-new-flag value delete pod x
+expect staging-eu destroy confirm -- helm --some-new-flag value uninstall api
+expect prod-eu    read    allow   -- kubectl --kuberc /tmp/x get pods
+
+# in a pane a command is judged by where it will really run
 pane local    want allow   -- kubectl delete pod x
 pane prod     want deny    -- kubectl delete pod x
 pane unlocked want confirm -- kubectl delete pod x
@@ -150,14 +170,16 @@ REGIS_PANE="$tmp/pane-prod"  KUBECONFIG="$tmp/kind"  want allow -- kubectl delet
 pane unlocked want deny -- kubectl --kubeconfig "$tmp/other" delete pod x
 REGIS_PANE="$tmp/pane-unlocked" KUBECONFIG="$tmp/other" want deny -- kubectl delete pod x
 pane unlocked want deny -- kubectl --cluster prod-us delete pod x --context staging-eu
+pane unlocked want deny -- kubectl --cluster staging-eu apply -f x.yaml
+pane unlocked want deny -- kubectl --server https://10.1.2.3:6443 apply -f x.yaml
 
 # names that end in prod are prod; ones that only contain the letters are not
 tiers=""
-for c in acmeprod eu1prod myProd prod-eu k8s-prd production-1 live-eu product-dev nonprod-eu pre-production olive kind-dev; do
+for c in acmeprod eu1prod myProd prod-eu k8s-prd production-1 live-eu canon-prod knot-prod product-dev nonprod-eu pre-production olive kind-dev; do
   tiers="$tiers$c=$(regis tier "$c") "
 done
 n=$((n+1))
-want_tiers="acmeprod=prod eu1prod=prod myProd=prod prod-eu=prod k8s-prd=prod production-1=prod live-eu=prod product-dev=shared nonprod-eu=shared pre-production=shared olive=shared kind-dev=local "
+want_tiers="acmeprod=prod eu1prod=prod myProd=prod prod-eu=prod k8s-prd=prod production-1=prod live-eu=prod canon-prod=prod knot-prod=prod product-dev=shared nonprod-eu=shared pre-production=shared olive=shared kind-dev=local "
 [ "$tiers" = "$want_tiers" ] || { fail=$((fail+1)); printf 'FAIL tiers\n     want %s\n     got  %s\n' "$want_tiers" "$tiers"; }
 
 # strict panes: inside Rex, outside a regis pane, only local clusters are in reach

@@ -36,7 +36,7 @@ done
 [ -f "$CONFIG/config" ] && . "$CONFIG/config"
 
 [ -n "${REGIS_PROD_PATTERN:-}" ] || REGIS_PROD_PATTERN='(prod|prd|production)([^a-z]|$)|(^|[^a-z])live([^a-z]|$)'
-[ -n "${REGIS_NONPROD_PATTERN:-}" ] || REGIS_NONPROD_PATTERN='(non|pre|not)[-_. ]?(prod|prd)'
+[ -n "${REGIS_NONPROD_PATTERN:-}" ] || REGIS_NONPROD_PATTERN='(^|[^a-z])(non|pre|not)[-_. ]?(prod|prd)'
 [ -n "${REGIS_LOCAL_PATTERN:-}" ] || REGIS_LOCAL_PATTERN='^(kind-|k3d-|minikube|docker-desktop|orbstack|rancher-desktop|colima|microk8s|k0s|kwok)'
 : "${REGIS_UNLOCK_MINUTES:=15}"
 : "${REGIS_PROD_BG:=#2b1014}"     # pane background on a prod context
@@ -78,6 +78,11 @@ die() {
   printf '%sregis:%s %s\n' "$C_RED" "$C_OFF" "$*" >&2
   pause
   exit 1
+}
+
+# An option that takes a value was given as the last word.
+need_value() { # $# OPTION
+  [ "$1" -ge 2 ] || die "$2 needs a value"
 }
 
 need() {
@@ -209,7 +214,14 @@ load_pane() {
   # Something other than regis wrote the overlay (kind, gcloud, kubectx…).
   # What kubectl will do has changed, so catch up before anything is judged
   # or shown by the old notes.
-  if overlay_drifted; then resync_pane; fi
+  if [ ! -f "$PANE/kubeconfig" ]; then
+    # The overlay is gone and the notes remain. Without it kubectl follows
+    # your kubeconfig's own current context, so put the pane back on its own,
+    # or if that context no longer exists, find out where the pane is now.
+    if write_overlay; then meta_write; else resync_pane; fi
+  elif overlay_drifted; then
+    resync_pane
+  fi
   return 0
 }
 
@@ -338,23 +350,39 @@ split3() {
 adopt_overlay() {
   local ov="$PANE/kubeconfig"
   [ -n "$PANE" ] && [ -f "$ov" ] && [ -f "$PANE/meta" ] || return 0
-  local own full foreign
+  local own full foreign info bc="" bu="" bn=""
   own=$(meta_get "$PANE" context)
+  # What your real kubeconfig says the pane's context is. If the overlay's
+  # copy names another cluster or user, a tool re-pointed the context (aws eks
+  # update-kubeconfig --alias, kubectl config set-context --current --cluster)
+  # and that belongs in the real file as well, or it would be undone here.
+  info=$(context_info "$own")
+  if [ -n "$info" ]; then
+    split3 "$info"
+    bc=$F1 bu=$F2 bn=$F3
+  fi
   # shellcheck disable=SC2016
-  local extra='((.clusters // []) | length) + ((.users // []) | length)
-    + ([.contexts[]? | select(.name != $own)] | length) > 0'
+  local moved='select(.name == $own and $bc != ""
+      and ((.context.cluster // "") != $bc or (.context.user // "") != $bu))'
+  local extra="((.clusters // []) | length) + ((.users // []) | length)
+    + ([.contexts[]? | select(.name != \$own)] | length)
+    + ([.contexts[]? | $moved] | length) > 0"
   # As regis writes it the overlay is JSON, which is cheap to check. A tool
   # that rewrote it leaves YAML, and that takes kubectl to read.
   if full=$(jq -c . "$ov" 2>/dev/null) && [ -n "$full" ]; then
-    printf '%s' "$full" | jq -e --arg own "$own" "$extra" >/dev/null 2>&1 || return 0
+    printf '%s' "$full" | jq -e --arg own "$own" --arg bc "$bc" --arg bu "$bu" "$extra" >/dev/null 2>&1 || return 0
   fi
   kubectl_bin
   full=$("$KUBECTL" config view --kubeconfig "$ov" --raw -o json 2>/dev/null) || return 0
-  printf '%s' "$full" | jq -e --arg own "$own" "$extra" >/dev/null 2>&1 || return 0
-  foreign=$(printf '%s' "$full" | jq --arg own "$own" '{
-      apiVersion: "v1", kind: "Config",
+  printf '%s' "$full" | jq -e --arg own "$own" --arg bc "$bc" --arg bu "$bu" "$extra" >/dev/null 2>&1 || return 0
+  # The pane's namespace is the pane's own: a re-pointed context goes back
+  # with the namespace your real kubeconfig had for it.
+  foreign=$(printf '%s' "$full" | jq --arg own "$own" --arg bc "$bc" --arg bu "$bu" --arg bn "$bn" "{
+      apiVersion: \"v1\", kind: \"Config\",
       clusters: (.clusters // []), users: (.users // []),
-      contexts: [.contexts[]? | select(.name != $own)] }')
+      contexts: ([.contexts[]? | select(.name != \$own)]
+        + [.contexts[]? | $moved | .context |= (del(.namespace)
+            + (if \$bn != \"\" then {namespace: \$bn} else {} end))]) }")
 
   local what
   what=$(printf '%s' "$foreign" | jq -r '[.contexts[].name] | join(", ")')
@@ -487,11 +515,11 @@ guard_parse() {
   G_TOOL=$1
   shift
   G_VERB="" G_SUB="" G_CTX="" G_NS="" G_DRY="" G_ALLNS="" G_ALL="" G_FORCE="" G_PRUNE="" G_ZERO=""
-  G_KCFG="" G_DIRECT="" G_OWNKC="" G_POS=()
+  G_KCFG="" G_DIRECT="" G_DIRECT_PROD="" G_OWNKC="" G_HELP="" G_POS=()
   local vflags="" a want="" after_verb=""
   case "$G_TOOL" in
-    kubectl) vflags=" --kubeconfig --cluster --user --as --as-group --as-uid --token --server -s --certificate-authority --client-certificate --client-key --request-timeout --cache-dir --tls-server-name --password --username --profile --profile-output --log-flush-frequency -v --v --vmodule " ;;
-    helm) vflags=" --kubeconfig --kube-apiserver --kube-as-user --kube-as-group --kube-token --kube-ca-file --kube-tls-server-name --registry-config --repository-cache --repository-config --burst-limit --qps " ;;
+    kubectl) vflags=" --kubeconfig --cluster --user --as --as-group --as-uid --token --server -s --certificate-authority --client-certificate --client-key --request-timeout --cache-dir --tls-server-name --password --username --profile --profile-output --log-flush-frequency -v --v --vmodule --kuberc " ;;
+    helm) vflags=" --kubeconfig --kube-apiserver --kube-as-user --kube-as-group --kube-token --kube-ca-file --kube-tls-server-name --registry-config --repository-cache --repository-config --burst-limit --qps --color --colour --content-cache " ;;
   esac
   for a in "$@"; do
     if [ -n "$want" ]; then
@@ -499,7 +527,7 @@ guard_parse() {
         ctx) G_CTX=$a ;;
         ns) G_NS=$a ;;
         kcfg) G_KCFG=$a ;;
-        direct) G_DIRECT=$a ;;
+        direct) guard_direct "$a" ;;
         replicas) [ "$a" = 0 ] && G_ZERO=1 ;;
       esac
       want=""
@@ -515,7 +543,7 @@ guard_parse() {
       --kubeconfig=*) G_KCFG=${a#*=} ;;
       --kubeconfig) want=kcfg ;;
       # Flags that pick the cluster without going through a context.
-      --server=* | --cluster=* | --kube-apiserver=*) G_DIRECT=${a#*=} ;;
+      --server=* | --cluster=* | --kube-apiserver=*) guard_direct "${a#*=}" ;;
       --server | --cluster | --kube-apiserver) want=direct ;;
       --dry-run | --dry-run=client | --dry-run=server | --dry-run=true) G_DRY=1 ;;
       # The last one given is the one that counts.
@@ -526,13 +554,14 @@ guard_parse() {
       --prune | --prune=true) G_PRUNE=1 ;;
       --replicas=0) G_ZERO=1 ;;
       --replicas) want=replicas ;;
+      -h | --help) G_HELP=1 ;;
       -*)
         after_verb=""
         # kubectl's -s is --server wherever it stands.
         if [ "$G_TOOL" = kubectl ]; then
           case "$a" in
             -s) want=direct; continue ;;
-            -s?*) G_DIRECT=${a#-s} G_DIRECT=${G_DIRECT#=}; continue ;;
+            -s?*) a=${a#-s}; guard_direct "${a#=}"; continue ;;
           esac
         fi
         if [ -z "$G_VERB" ]; then
@@ -553,6 +582,21 @@ guard_parse() {
         ;;
     esac
   done
+  # helm takes its context, server and namespace from the environment too.
+  if [ "$G_TOOL" = helm ]; then
+    [ -n "$G_CTX" ] || G_CTX=${HELM_KUBECONTEXT:-}
+    [ -n "$G_NS" ] || G_NS=${HELM_NAMESPACE:-}
+    [ -n "$G_DIRECT" ] || [ -z "${HELM_KUBEAPISERVER:-}" ] || guard_direct "$HELM_KUBEAPISERVER"
+  fi
+}
+
+# A cluster or server named directly. Any one that looks like prod is kept:
+# kubectl takes --server and --cluster together.
+guard_direct() {
+  [ -n "$1" ] || return 0
+  G_DIRECT=$1
+  [ "$(tier_of "$1")" = prod ] && G_DIRECT_PROD=$1
+  return 0
 }
 
 # Settle G_SUB for a verb that has subcommands, given the ones it has. The
@@ -613,9 +657,20 @@ guard_classify() {
       [ "$v" = "$G_VERB" ] && c=read
     done
   fi
+  # A verb regis doesn't know may be the value of a flag it doesn't know
+  # ("kubectl --new-flag x delete …"), with the real verb somewhere after it.
+  if [ "$c" = unknown ]; then
+    for v in ${G_POS[@]+"${G_POS[@]}"}; do
+      case "$G_TOOL:$v" in
+        kubectl:delete | kubectl:drain | helm:uninstall | helm:delete | helm:del | helm:un | helm:rollback) c=destroy ;;
+      esac
+    done
+  fi
   if [ -n "$G_DRY" ]; then
     case "$c" in write | destroy) c=read ;; esac
   fi
+  # Asking for help prints help, whatever the verb.
+  [ -n "$G_HELP" ] && c=read
   G_CLASS=$c
 }
 
@@ -637,14 +692,15 @@ guard_decide() {
   if [ -n "$G_DIRECT" ]; then
     # --server and --cluster send the command somewhere the context doesn't
     # name. Go by that name too, and never take it for a local cluster.
-    if [ "$(tier_of "$G_DIRECT")" = prod ]; then
-      G_TIER=prod G_ELSEWHERE="it names '$G_DIRECT' directly, which looks like prod"
+    G_ELSEWHERE="it names '$G_DIRECT' directly"
+    if [ -n "$G_DIRECT_PROD" ]; then
+      G_TIER=prod G_ELSEWHERE="it names '$G_DIRECT_PROD' directly, which looks like prod"
     elif [ "$G_TIER" = local ]; then
       G_TIER=shared
     fi
   fi
   case "$G_CLASS" in read | config) return 0 ;; esac
-  [ -n "$G_ECTX" ] || return 0
+  [ -n "$G_ECTX" ] || [ -n "$G_DIRECT" ] || return 0
   case "$G_TIER" in
     local) ;;
     shared) [ "$G_CLASS" = destroy ] && G_DECISION=confirm ;;
@@ -800,6 +856,13 @@ guard_preview() {
   for a in "$@"; do
     if [ -n "$skip" ]; then skip=""; continue; fi
     case "$a" in
+      # The objects come on standard input, and that is for the delete itself.
+      - | -f- | -f=- | --filename=-)
+        say "   ${C_DIM}reads what to delete from standard input, so it can't be listed first${C_OFF}"
+        return 0
+        ;;
+    esac
+    case "$a" in
       delete)
         if [ -z "$done_verb" ]; then out+=(get); done_verb=1; else out+=("$a"); fi
         ;;
@@ -808,7 +871,7 @@ guard_preview() {
       *) out+=("$a") ;;
     esac
   done
-  names=$("$KUBECTL" "${out[@]}" -o name --ignore-not-found --request-timeout=8s 2>/dev/null) || return 0
+  names=$("$KUBECTL" "${out[@]}" -o name --ignore-not-found --request-timeout=8s 2>/dev/null </dev/null) || return 0
   [ -n "$names" ] || { say "   ${C_DIM}matches nothing right now${C_OFF}"; return 0; }
   n=$(printf '%s\n' "$names" | wc -l | tr -d ' ')
   say "   ${C_BLD}matches $n object(s):${C_OFF}"
@@ -953,11 +1016,11 @@ cmd_enter() {
   local c="" n="" title="" until=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      -c | --context) c=$2; shift 2 ;;
-      -n | --namespace) n=$2; shift 2 ;;
-      --title) title=$2; shift 2 ;;
-      --unlock-until) until=$2; shift 2 ;;
-      --kubeconfig) BASE=$2; export REGIS_BASE_KUBECONFIG="$2"; shift 2 ;;
+      -c | --context) need_value $# "$1"; c=$2; shift 2 ;;
+      -n | --namespace) need_value $# "$1"; n=$2; shift 2 ;;
+      --title) need_value $# "$1"; title=$2; shift 2 ;;
+      --unlock-until) need_value $# "$1"; until=$2; shift 2 ;;
+      --kubeconfig) need_value $# "$1"; BASE=$2; export REGIS_BASE_KUBECONFIG="$2"; shift 2 ;;
       --) shift; break ;;
       *) break ;;
     esac
@@ -1001,6 +1064,8 @@ cmd_enter() {
 
   export REGIS_PANE="$PANE" REGIS_BASE_KUBECONFIG="$BASE"
   export KUBECONFIG="$PANE/kubeconfig:$BASE"
+  # What runs here belongs to this pane, not to a popup or the pane it came from.
+  unset REGIS_ORIGIN REGIS_POPUP REGIS_FOCUS_FILE
   case ":$PATH:" in *":$PANE/bin:"*) ;; *) export PATH="$PANE/bin:$PATH" ;; esac
   (decorate &) >/dev/null 2>&1
 
@@ -1038,7 +1103,9 @@ spawn() {
   shift 4
   local enter=("$REGIS_BIN" enter -c "$CTX" -n "$NS" --kubeconfig "$BASE")
   [ -n "$label" ] && enter+=(--title "$label")
-  is_unlocked && enter+=(--unlock-until "$UNLOCK_UNTIL")
+  # An unlock stays in its pane. The one thing that takes it along is a shell
+  # into a pod, which is a single command the unlocked pane was asked for.
+  [ -n "$CARRY_UNLOCK" ] && is_unlocked && enter+=(--unlock-until "$UNLOCK_UNTIL")
   [ $# -gt 0 ] && enter+=(-- "$@")
   if ! in_rex; then
     exec "${enter[@]}"
@@ -1057,6 +1124,7 @@ spawn() {
   return 0
 }
 
+CARRY_UNLOCK=""
 spawn_quiet() { spawn "$@" || die "couldn't open a pane"; }
 
 # When a popup closes, Rex picks the next pane to focus on its own. Say which
@@ -1473,8 +1541,8 @@ cmd_tail() {
   local grep_re="" refs=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      -g | --grep) grep_re=$2; shift 2 ;;
-      -n | --namespace) NS=$2; shift 2 ;;
+      -g | --grep) need_value $# "$1"; grep_re=$2; shift 2 ;;
+      -n | --namespace) need_value $# "$1"; NS=$2; shift 2 ;;
       -*) die "regis tail: unknown option $1 (usage: regis tail [-n NAMESPACE] [-g REGEX] REF…)" ;;
       *) refs+=("$1"); shift ;;
     esac
@@ -1574,7 +1642,7 @@ cmd_watch() {
   local interval=2
   while [ $# -gt 0 ]; do
     case "$1" in
-      -n) interval=$2; shift 2 ;;
+      -n) need_value $# "$1"; interval=$2; shift 2 ;;
       --) shift; break ;;
       *) break ;;
     esac
@@ -1695,8 +1763,10 @@ open_shell() { # POD [CONTAINER]
     fi
   fi
   guard_precheck kubectl --context "$CTX" -n "$NS" exec "$pod" || { pause_inline; return 1; }
+  CARRY_UNLOCK=1
   spawn_quiet below "sh $pod" true 45 "$SHIMS/kubectl" --context "$CTX" -n "$NS" exec -it "$pod" \
     ${container:+-c "$container"} -- sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'
+  CARRY_UNLOCK=""
 }
 
 cmd_sh() {

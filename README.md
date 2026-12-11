@@ -83,14 +83,16 @@ gets wrong with `regis tier set CONTEXT prod|shared|local`.
 **Prod is read-only until you unlock it.** `regis unlock` asks you to type the
 context name, then allows writes in that pane only, for 15 minutes. Deletes
 still list their targets and ask. The unlock ends when the time runs out, when
-you run `regis lock`, or when the pane switches context.
+you run `regis lock`, or when the pane switches context. A tab or pane opened
+from an unlocked pane starts locked. The one exception is a shell into a pod
+(`regis sh`), which is the unlocked pane's own command in a pane of its own.
 
 **Confirmations need a person.** A delete on a shared or prod cluster from a
 script or an agent, with no terminal to answer on, is refused. Set
 `REGIS_ASSUME_YES=1` to allow it on shared clusters. Nothing overrides prod.
 
 **Dry runs are reads.** `--dry-run=client|server` and `kubectl diff` pass on
-every tier.
+every tier. So does anything with `--help`.
 
 To see how any command would be judged without running it:
 
@@ -101,7 +103,8 @@ regis guard --explain kubectl --context prod-eu delete pod x
 **A command is judged by where it will run.** That is the pane's context,
 unless the command says otherwise: `--context`, a kubeconfig of its own
 (`--kubeconfig other.yaml`, or `KUBECONFIG=other.yaml kubectl …`), or a cluster
-named directly (`--cluster`, `--server`). A kubeconfig of its own is judged by
+named directly (`--cluster`, `--server`). helm's `HELM_KUBECONTEXT` and
+`HELM_KUBEAPISERVER` count the same way. A kubeconfig of its own is judged by
 the context that file points at. A cluster named directly is judged by that
 name as well as the context's, and never counts as local. An unlock covers
 none of these: it is for the pane's context, reached the pane's way.
@@ -206,7 +209,7 @@ control.
 ## Tests
 
 ```sh
-test/guard.sh                      # how the guard judges ~140 commands
+test/guard.sh                      # how the guard judges ~150 commands
 test/adopt.sh                      # other tools writing to a pane's kubeconfig
 test/pane.sh                       # a pane runs commands where it judges them; its state; its shell
 test/strict.sh                     # strict panes, in a shell set up by regis init

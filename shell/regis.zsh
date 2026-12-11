@@ -9,9 +9,13 @@
 [[ -n $REGIS_DIR ]] || return 0
 
 # Interactive kubectl/helm always go through the guard, whatever PATH says.
-regis()   { command $REGIS_DIR/bin/regis "$@" }
-kubectl() { command $REGIS_DIR/shims/kubectl "$@" }
-(( $+commands[helm] )) && helm() { command $REGIS_DIR/shims/helm "$@" }
+# Written with `function`: an alias of the same name (alias kubectl=kubecolor)
+# would otherwise be expanded here and stop this whole file from loading. Such
+# an alias still wins when you type the name; what it runs finds the guard on
+# the pane's PATH.
+function regis   { command $REGIS_DIR/bin/regis "$@" }
+function kubectl { command $REGIS_DIR/shims/kubectl "$@" }
+if (( $+commands[helm] )); then function helm { command $REGIS_DIR/shims/helm "$@" }; fi
 
 # Scripts started from this pane find the guard first on PATH too.
 if [[ -n $REGIS_PANE && -d $REGIS_PANE/bin ]]; then
@@ -20,8 +24,8 @@ fi
 
 # Short names, unless you already use them for something else.
 (( $+aliases[k]  || $+functions[k]  || $+commands[k]  )) || alias k=kubectl
-(( $+aliases[kx] || $+functions[kx] || $+commands[kx] )) || kx() { regis ctx "$@" }
-(( $+aliases[kn] || $+functions[kn] || $+commands[kn] )) || kn() { regis ns "$@" }
+(( $+aliases[kx] || $+functions[kx] || $+commands[kx] )) || function kx { regis ctx "$@" }
+(( $+aliases[kn] || $+functions[kn] || $+commands[kn] )) || function kn { regis ns "$@" }
 (( $+functions[compdef] )) && compdef k=kubectl 2>/dev/null
 
 # The prompt shows what this pane points at, read fresh from the pane's state.
@@ -63,11 +67,11 @@ _regis_precmd() {
     # This shell is the one at the prompt: regis signals it when the pane changes.
     print -r -- $$ >| $REGIS_PANE/shell.pid
     # A tool that isn't kubectl (kind, gcloud, kubectx…) changed what this pane
-    # points at: have regis catch up before the prompt claims anything.
-    if [[ -r $REGIS_PANE/kubeconfig ]]; then
-      [[ "$(<$REGIS_PANE/kubeconfig)" == "$(cat $REGIS_PANE/kubeconfig.seen 2>/dev/null)" ]] ||
-        command $REGIS_DIR/bin/regis sync
-    fi
+    # points at, or its kubeconfig is gone: have regis catch up before the
+    # prompt claims anything.
+    [[ -r $REGIS_PANE/kubeconfig &&
+      "$(<$REGIS_PANE/kubeconfig)" == "$(cat $REGIS_PANE/kubeconfig.seen 2>/dev/null)" ]] ||
+      command $REGIS_DIR/bin/regis sync
   elif [[ -n $REGIS_STRICT_KUBECONFIG && -s $REGIS_STRICT_KUBECONFIG ]]; then
     # Strict panes: a tool wrote a new cluster where KUBECONFIG points here.
     # Have regis move it into your real kubeconfig.
