@@ -5,7 +5,7 @@
 # cluster.
 #
 #   test/pane.sh                    BASH_BIN=/bin/bash test/pane.sh
-# shellcheck disable=SC2016
+# shellcheck disable=SC2016,SC2089,SC2090
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 BASH_BIN=${BASH_BIN:-bash}
@@ -26,6 +26,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" XDG_STATE_HOME="$T/state" XDG_CONFIG_HOME="$T/config" REGIS_DIR="$here" NO_COLOR=1
 unset REX_BLOCK REX_SERVER REGIS_PANE REGIS_ORIGIN REGIS_BASE_KUBECONFIG KUBECONFIG ZDOTDIR PROMPT_COMMAND
+unset HELM_KUBECONTEXT HELM_KUBEAPISERVER HELM_NAMESPACE
 mkdir -p "$HOME/.kube" "$T/bin"
 BASE="$HOME/.kube/config"
 PANES="$XDG_STATE_HOME/regis/panes"
@@ -94,7 +95,39 @@ check "prod through --kubeconfig is refused" "$(printf '%s' "$out" | grep -c 're
 check "the pane's own kubeconfig with more appended still counts as the pane" \
   "$(in_pane 'KUBECONFIG=$KUBECONFIG:$T/kind-other "$K" apply -f x.yaml' | cut -d' ' -f1-2)" "RAN staging-eu"
 
-# 3. A context with no user keeps its namespace.
+# The overlay is what holds a pane on its context. If it goes missing the pane
+# is put back, not left to follow the real kubeconfig's current context.
+"$REAL" config --kubeconfig "$BASE" use-context prod-eu >/dev/null
+out=$(in_pane 'rm "$REGIS_PANE/kubeconfig"; "$K" apply -f x.yaml')
+check "a pane whose kubeconfig was removed is put back on its context" "$(printf '%s' "$out" | cut -d' ' -f1-2)" "RAN staging-eu"
+"$REAL" config --kubeconfig "$BASE" use-context staging-eu >/dev/null
+
+# A delete fed on standard input still gets its input after the preview.
+out=$(in_pane 'printf "one\ntwo\n" | REGIS_ASSUME_YES=1 "$K" delete -f - 2>/dev/null; true')
+check "delete -f - runs" "$(printf '%s' "$out" | grep -c RAN)" "1"
+cat >"$T/bin/kubectl-count" <<EOF
+#!/bin/sh
+case " \$* " in *" config "*) exec "$REAL" "\$@" ;; *" get "*) exit 0 ;; esac
+echo "STDIN \$(wc -l | tr -d ' ')"
+EOF
+chmod +x "$T/bin/kubectl-count"
+mkdir -p "$T/count" && ln -sf "$T/bin/kubectl-count" "$T/count/kubectl"
+out=$(PATH="$T/count:$PATH" in_pane 'printf "one\ntwo\n" | REGIS_ASSUME_YES=1 "$K" delete -f - 2>/dev/null')
+check "…with its standard input intact" "$out" "STDIN 2"
+
+# 3. An unlock stays in its pane: a tab opened from an unlocked pane is locked.
+soon=$(($(date +%s) + 600))
+E='"$BASH_BIN" "$REGIS_DIR/bin/regis" guard --explain kubectl apply -f x.yaml'
+export E soon BASH_BIN
+out=$(regis enter -c prod-eu --unlock-until "$soon" -- "$BASH_BIN" -c "$E" 2>&1)
+d=${out##*decision=}
+check "an unlocked pane allows the write" "${d%% *}" "allow"
+out=$(echo "$E" | SHELL=$BASH_BIN regis enter -c prod-eu --unlock-until "$soon" -- \
+  "$BASH_BIN" -c '"$BASH_BIN" "$REGIS_DIR/bin/regis" tab prod-eu' 2>/dev/null | grep decision=)
+d=${out##*decision=}
+check "a tab opened from it does not" "${d%% *}" "deny"
+
+# A context with no user keeps its namespace.
 check "context with no user" \
   "$(regis enter -c nouser -- "$BASH_BIN" -c 'jq -c ".contexts[0].context" "$REGIS_PANE/kubeconfig"' 2>&1)" \
   '{"cluster":"staging-eu","user":"","namespace":"team"}'
@@ -134,20 +167,45 @@ check "bash: the prompt has no errors" "$(grep -ci 'bad substitution\|syntax err
 check "bash: the prompt names the pane" "$(grep -q '⎈ staging-eu/shop' "$T/err" && echo yes)" "yes"
 out=$(printf '%s\n' 'export KUBECONFIG=/somewhere/else' 'true' | SHELL=$BASH_BIN regis enter -c staging-eu 2>&1)
 check "bash: the prompt says when KUBECONFIG was changed by hand" "$(printf '%s' "$out" | grep -q 'KUBECONFIG set by hand' && echo yes)" "yes"
+# …the status of your last command still reaches your own PROMPT_COMMAND, and
+# a prompt that is rebuilt every time still gets the segment.
+printf '%s\n' 'PROMPT_COMMAND='"'"'LAST=$?; PS1="[last=$LAST] "'"'" >"$HOME/.bashrc"
+printf '%s\n' 'false' 'true' | SHELL=$BASH_BIN regis enter -c staging-eu >/dev/null 2>"$T/err"
+check "bash: \$? reaches your PROMPT_COMMAND" "$(grep -q 'last=1' "$T/err" && echo yes)" "yes"
+check "bash: a rebuilt prompt keeps the segment" "$(grep -q '⎈ staging-eu/shop.*last=1' "$T/err" && echo yes)" "yes"
+# …and an alias called kubectl doesn't stop the shell integration loading.
+printf '%s\n' 'shopt -s expand_aliases' 'alias kubectl=kubecolor' >"$HOME/.bashrc"
+out=$(echo 'type -t kx' | SHELL=$BASH_BIN regis enter -c staging-eu 2>/dev/null)
+check "bash: loads beside an alias named kubectl" "$out" "function"
 if command -v zsh >/dev/null 2>&1; then
-  out=$(echo 'print -r -- "KC=${KUBECONFIG%%:*}"' | SHELL=$(command -v zsh) regis enter -c staging-eu 2>/dev/null)
-  check "zsh: the pane's kubeconfig survives .zshrc" "$(printf '%s\n' "$out" | grep -c "^KC=$PANES/.*/kubeconfig\$")" "1"
+  printf '%s\n' 'export KUBECONFIG=/somewhere/else' 'alias kubectl=kubecolor' >"$HOME/.zshrc"
+  out=$(echo 'print -r -- "KC=${KUBECONFIG%%:*} kx=${+functions[kx]} hook=${+functions[_regis_precmd]}"' |
+    SHELL=$(command -v zsh) regis enter -c staging-eu 2>/dev/null)
+  check "zsh: the pane's kubeconfig survives .zshrc" "$(printf '%s\n' "$out" | grep -c "^KC=$PANES/.*/kubeconfig ")" "1"
+  check "zsh: loads beside an alias named kubectl" "$(printf '%s\n' "$out" | grep -c 'kx=1 hook=1')" "1"
 fi
 
 # 6. regis watch waits between runs, with or without a terminal, on any bash.
 : >"$T/runs"
-regis watch -n 0.5 -- sh -c 'echo run >>"$T/runs"' >/dev/null 2>&1 &
+"$BASH_BIN" "$here/bin/regis" watch -n 0.5 -- sh -c 'echo run >>"$T/runs"' >/dev/null 2>&1 &
 w=$!
 sleep 3
 kill "$w" 2>/dev/null
 wait "$w" 2>/dev/null
 runs=$(wc -l <"$T/runs" | tr -d ' ')
 check "watch paces itself ($runs runs in 3s)" "$([ "$runs" -ge 2 ] && [ "$runs" -le 8 ] && echo ok)" "ok"
+
+
+# 7. An option given without its value is an error, not a loop.
+for c in 'watch -n' 'enter -c' 'tail -g'; do
+  # shellcheck disable=SC2086
+  "$BASH_BIN" "$here/bin/regis" $c >/dev/null 2>&1 &
+  w=$!
+  sleep 1
+  if kill "$w" 2>/dev/null; then r=hung; else r=returned; fi
+  wait "$w" 2>/dev/null
+  check "regis $c with nothing after it" "$r" "returned"
+done
 
 printf '%d/%d passed\n' "$pass" "$((pass + fail))"
 [ "$fail" -eq 0 ]
